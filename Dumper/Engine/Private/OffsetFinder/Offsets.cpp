@@ -155,7 +155,39 @@ void Off::InSDK::World::InitGWorld()
 		auto Results = Platform::FindAllAlignedValuesInProcess(Obj.GetAddress());
 
 		void* Result = nullptr;
-		if (Results.size())
+
+		/*
+		* GWorld is a static UWorld* in the executable's own data section. Every other hit is a heap object
+		* pointing back at the world (GameInstance, ULevel, streaming levels, subsystems), and titles that
+		* keep more than two of those alive used to end up with "Detected N GWorld" and no offset at all.
+		* MEM_IMAGE tells a module image apart from a private heap allocation, so the static slot survives
+		* the filter on its own.
+		*/
+		std::vector<void*> ImageResident;
+		ImageResident.reserve(Results.size());
+
+		for (void* const Candidate : Results)
+		{
+			MEMORY_BASIC_INFORMATION Mbi = {};
+
+			if (VirtualQuery(Candidate, &Mbi, sizeof(Mbi)) == 0)
+				continue;
+
+			if (Mbi.Type != MEM_IMAGE)
+				continue;
+
+			if ((Mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) == 0)
+				continue;
+
+			ImageResident.push_back(Candidate);
+		}
+
+		if (ImageResident.size() == 1)
+		{
+			Result = ImageResident[0];
+			std::cerr << std::format("GWorld: kept the module-resident pointer out of {} candidate(s)\n\n", Results.size());
+		}
+		else if (Results.size())
 		{
 			if (Results.size() == 1)
 			{
@@ -185,6 +217,12 @@ void Off::InSDK::World::InitGWorld()
 			else
 			{
 				std::cerr << std::format("Detected {} GWorld \n\n", Results.size());
+
+				for (void* const Candidate : ImageResident)
+				{
+					std::cerr << std::format("  module-resident candidate at 0x{:X} (module offset 0x{:X})\n",
+					                         reinterpret_cast<uintptr_t>(Candidate), Platform::GetOffset(Candidate));
+				}
 			}
 		}
 

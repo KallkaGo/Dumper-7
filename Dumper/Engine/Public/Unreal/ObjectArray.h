@@ -39,10 +39,28 @@ private:
 public:
 	static void InitDecryption(uint8_t* (*DecryptionFunction)(void* ObjPtr), const char* DecryptionLambdaAsStr);
 
+	/* Applies the configured pointer decryption; the offset validation helpers live outside the class. */
+	static inline void* DecryptObjectArrayPointer(void* Ptr)
+	{
+		return DecryptPtr(Ptr);
+	}
+
 	static void Init(bool bScanAllMemory = false, const char* const ModuleName = Settings::General::DefaultModuleName);
 
 	static void Init(int32 GObjectsOffset, const FFixedUObjectArrayLayout& ObjectArrayLayout = FFixedUObjectArrayLayout(), const char* const ModuleName = Settings::General::DefaultModuleName);
 	static void Init(int32 GObjectsOffset, int32 ElementsPerChunk, const FChunkedFixedUObjectArrayLayout& ObjectArrayLayout = FChunkedFixedUObjectArrayLayout(), const char* const ModuleName = Settings::General::DefaultModuleName);
+
+	/*
+	* Fallback for games whose object array does not satisfy the strict validation
+	* thresholds (modified UObject count limits, stripped section names, unusual
+	* FUObjectItem strides). Relaxes the numeric bounds, then proves a candidate by
+	* following the chunk -> item -> UObject chain and matching UObject::InternalIndex.
+	* Returns true and fully initializes the array when a candidate is accepted.
+	*/
+	static bool InitFromLooseScan(const char* const ModuleName = Settings::General::DefaultModuleName);
+
+	/* Prints the raw field values of every GObjects-shaped address, for manual offset hunting. */
+	static void ReportGObjectsDiagnostics(const char* const ModuleName = Settings::General::DefaultModuleName);
 
 	static void DumpObjects(const fs::path& Path, bool bWithPathname = false);
 	static void DumpObjectsWithProperties(const fs::path& Path, bool bWithPathname = false);

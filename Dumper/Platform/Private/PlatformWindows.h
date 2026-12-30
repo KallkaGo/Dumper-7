@@ -128,6 +128,23 @@ namespace PlatformWindows
 	void* IterateSectionWithCallback(const SectionInfo& Info, const std::function<bool(void* Address)>& Callback, uint32_t Granularity = 0x4, uint32_t OffsetFromEnd = 0x0);
 	void* IterateAllSectionsWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity = 0x4, uint32_t OffsetFromEnd = 0x0, const char* const ModuleName = Settings::General::DefaultModuleName);
 
+	/*
+	* Like IterateAllSectionsWithCallback, but restricted to sections that are writable at runtime.
+	* Global engine state (GObjects, GNames, GWorld) always lives in such a section, and skipping the
+	* read-only bulk keeps scans over huge images fast.
+	*/
+	void* IterateWritableSectionsWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity = 0x4, uint32_t OffsetFromEnd = 0x0, const char* const ModuleName = Settings::General::DefaultModuleName);
+
+	/*
+	* Walks the module's mapped regions as the OS reports them, without consulting the PE header.
+	* Protectors wipe or encrypt in-memory section headers, which makes every section-based walk
+	* silently return nothing; MEMORY_BASIC_INFORMATION.AllocationBase still identifies the module.
+	*/
+	void* IterateWritableMemoryInModuleWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity = 0x4, uint32_t OffsetFromEnd = 0x0, const char* const ModuleName = Settings::General::DefaultModuleName);
+
+	/* Writes the raw in-memory PE header state to stderr, for diagnosing mangled headers. */
+	void ReportModuleHeaderState(const char* const ModuleName = Settings::General::DefaultModuleName);
+
 	bool IsAddressInAnyModule(const uintptr_t Address);
 	bool IsAddressInAnyModule(const void* Address);
 	bool IsAddressInProcessRange(const uintptr_t Address);

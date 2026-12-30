@@ -425,6 +425,69 @@ SectionInfo PlatformWindows::GetSectionInfo(const std::string& SectionName, cons
 	return WinSectionInfoToSectionInfo(WinSectionInfo);
 }
 
+namespace
+{
+	/*
+	* Visits an address range by walking the regions the OS actually reports, instead of trusting a
+	* header-declared size. A section header can claim far more than is ever committed — protectors
+	* truncate mappings, and a section's .bss-style tail may never be backed at all — and reading an
+	* uncommitted page is an immediate access violation that no amount of pre-checking recovers from.
+	*/
+	void* IterateCommittedRange(const uintptr_t Start, const uintptr_t End, const std::function<bool(void* Address)>& Callback,
+	                            const uint32_t Granularity, const uint32_t OffsetFromEnd, const bool bRequireWritable)
+	{
+		constexpr DWORD ReadableMask = (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+		constexpr DWORD WritableMask = (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+		constexpr DWORD BlockedMask = (PAGE_GUARD | PAGE_NOACCESS);
+
+		if (Start >= End)
+			return nullptr;
+
+		MEMORY_BASIC_INFORMATION Mbi = {};
+		uintptr_t Address = Start;
+
+		while (Address < End)
+		{
+			if (VirtualQuery(reinterpret_cast<const void*>(Address), &Mbi, sizeof(Mbi)) == 0)
+				break;
+
+			const uintptr_t RegionStart = reinterpret_cast<uintptr_t>(Mbi.BaseAddress);
+			const uintptr_t RegionEnd = RegionStart + Mbi.RegionSize;
+
+			if (RegionEnd <= Address)
+				break;
+
+			const bool bUsable = (Mbi.State == MEM_COMMIT)
+				&& ((Mbi.Protect & BlockedMask) == 0)
+				&& ((Mbi.Protect & ReadableMask) != 0)
+				&& (!bRequireWritable || (Mbi.Protect & WritableMask) != 0);
+
+			if (bUsable)
+			{
+				const uintptr_t IterationStart = (Address > RegionStart) ? Address : RegionStart;
+				uintptr_t IterationEnd = (RegionEnd < End) ? RegionEnd : End;
+
+				/* Same bound rule the original walker used: stop OffsetFromEnd bytes short of the end. */
+				if (IterationEnd > (IterationStart + OffsetFromEnd))
+				{
+					IterationEnd -= OffsetFromEnd;
+
+					for (uintptr_t CurrentAddress = IterationStart; CurrentAddress < IterationEnd; CurrentAddress += Granularity)
+					{
+						if (Callback(reinterpret_cast<void*>(CurrentAddress)))
+							return reinterpret_cast<void*>(CurrentAddress);
+					}
+				}
+			}
+
+			Address = RegionEnd;
+		}
+
+		return nullptr;
+	}
+}
+
+
 void* PlatformWindows::IterateSectionWithCallback(const SectionInfo& Info, const std::function<bool(void* Address)>& Callback, uint32_t Granularity, uint32_t OffsetFromEnd)
 {
 	const WindowsSectionInfo WinSectionInfo = SectionInfoToWinSectionInfo(Info);
@@ -432,19 +495,10 @@ void* PlatformWindows::IterateSectionWithCallback(const SectionInfo& Info, const
 	if (!WinSectionInfo.IsValid())
 		return nullptr;
 
-	const uintptr_t SectionBaseAddrss = WinSectionInfo.Imagebase + WinSectionInfo.SectionHeader->VirtualAddress;
-	const auto SectionIterationSize = GetAlignedSizeWithOffsetFromEnd(WinSectionInfo.SectionHeader->Misc.VirtualSize, Granularity, OffsetFromEnd);
+	const uintptr_t SectionStart = WinSectionInfo.Imagebase + WinSectionInfo.SectionHeader->VirtualAddress;
+	const uintptr_t SectionEnd = SectionStart + WinSectionInfo.SectionHeader->Misc.VirtualSize;
 
-	if (SectionIterationSize == -1)
-		return nullptr;
-
-	for (uintptr_t CurrentAddress = SectionBaseAddrss; CurrentAddress < (SectionBaseAddrss + SectionIterationSize); CurrentAddress += Granularity)
-	{
-		if (Callback(reinterpret_cast<void*>(CurrentAddress)))
-			return reinterpret_cast<void*>(CurrentAddress);
-	}
-
-	return nullptr;
+	return IterateCommittedRange(SectionStart, SectionEnd, Callback, Granularity, OffsetFromEnd, false);
 }
 
 void* PlatformWindows::IterateAllSectionsWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity, uint32_t OffsetFromEnd, const char* const ModuleName)
@@ -467,6 +521,153 @@ void* PlatformWindows::IterateAllSectionsWithCallback(const std::function<bool(v
 		});
 
 	return Result;
+}
+
+
+void* PlatformWindows::IterateWritableSectionsWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity, uint32_t OffsetFromEnd, const char* const ModuleName)
+{
+	void* Result = nullptr;
+
+	const uintptr_t ModuleBase = GetModuleBase(ModuleName);
+
+	IterateAllSectionObjects(ModuleBase, [ModuleBase, &Result, &Callback, Granularity, OffsetFromEnd](const IMAGE_SECTION_HEADER* Section) -> bool
+		{
+			if ((Section->Characteristics & IMAGE_SCN_MEM_WRITE) == 0)
+				return false;
+
+			const WindowsSectionInfo WinSectionInfo = { ModuleBase, Section };
+
+			if (void* Address = IterateSectionWithCallback(WinSectionInfoToSectionInfo(WinSectionInfo), Callback, Granularity, OffsetFromEnd))
+			{
+				Result = Address;
+				return true;
+			}
+
+			return false;
+		});
+
+	return Result;
+}
+
+
+void* PlatformWindows::IterateWritableMemoryInModuleWithCallback(const std::function<bool(void* Address)>& Callback, uint32_t Granularity, uint32_t OffsetFromEnd, const char* const ModuleName)
+{
+	const uintptr_t ModuleBase = GetModuleBase(ModuleName);
+
+	if (ModuleBase == 0)
+		return nullptr;
+
+	constexpr DWORD WritableMask = (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+	constexpr DWORD BlockedMask = (PAGE_GUARD | PAGE_NOACCESS);
+
+	MEMORY_BASIC_INFORMATION Mbi = {};
+	uintptr_t Address = ModuleBase;
+	int Guard = 0;
+
+	while (Address != 0 && Guard++ < 0x10000)
+	{
+		if (VirtualQuery(reinterpret_cast<const void*>(Address), &Mbi, sizeof(Mbi)) == 0)
+			break;
+
+		/* Every region of one image shares the image base as its allocation base. */
+		if (Mbi.AllocationBase != reinterpret_cast<const void*>(ModuleBase))
+			break;
+
+		if (Mbi.State == MEM_COMMIT && (Mbi.Protect & WritableMask) != 0 && (Mbi.Protect & BlockedMask) == 0)
+		{
+			const uintptr_t RegionStart = reinterpret_cast<uintptr_t>(Mbi.BaseAddress);
+			const uintptr_t RegionSize = Mbi.RegionSize;
+
+			if (RegionSize > (Granularity + OffsetFromEnd))
+			{
+				/* Same bound the section walker uses: never step past RegionSize - OffsetFromEnd. */
+				const uintptr_t IterationSize = RegionSize - (Granularity - 1) - OffsetFromEnd;
+
+				for (uintptr_t CurrentAddress = RegionStart; CurrentAddress < (RegionStart + IterationSize); CurrentAddress += Granularity)
+				{
+					if (Callback(reinterpret_cast<void*>(CurrentAddress)))
+						return reinterpret_cast<void*>(CurrentAddress);
+				}
+			}
+		}
+
+		const uintptr_t NextAddress = reinterpret_cast<uintptr_t>(Mbi.BaseAddress) + Mbi.RegionSize;
+
+		if (NextAddress <= Address)
+			break;
+
+		Address = NextAddress;
+	}
+
+	return nullptr;
+}
+
+
+void PlatformWindows::ReportModuleHeaderState(const char* const ModuleName)
+{
+	const uintptr_t ModuleBase = GetModuleBase(ModuleName);
+
+	std::cerr << "  target module : " << (ModuleName != nullptr ? ModuleName : "<main executable>") << "\n";
+	std::cerr << "  module base   : 0x" << std::hex << ModuleBase << std::dec << "\n";
+
+	if (ModuleBase == 0)
+	{
+		std::cerr << "  -> module base is null, every later step is meaningless\n";
+		return;
+	}
+
+	const auto* DosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(ModuleBase);
+	const auto DosMagic = static_cast<uint16_t>(DosHeader->e_magic);
+
+	std::cerr << "  DOS magic     : 0x" << std::hex << DosMagic << std::dec
+	          << (DosMagic == IMAGE_DOS_SIGNATURE ? " (MZ, intact)" : " (NOT MZ - header mangled)") << "\n";
+
+	if (DosMagic != IMAGE_DOS_SIGNATURE)
+	{
+		std::cerr << "  -> the in-memory PE header is unusable; section-based scanning cannot work\n";
+		return;
+	}
+
+	const uint32_t PeOffset = static_cast<uint32_t>(DosHeader->e_lfanew);
+	std::cerr << "  e_lfanew      : 0x" << std::hex << PeOffset << std::dec << "\n";
+
+	if (PeOffset == 0 || PeOffset > 0x1000)
+	{
+		std::cerr << "  -> e_lfanew is out of range; header mangled\n";
+		return;
+	}
+
+	const auto* NtHeaders = reinterpret_cast<const IMAGE_NT_HEADERS*>(ModuleBase + PeOffset);
+	const auto Signature = static_cast<uint32_t>(NtHeaders->Signature);
+
+	std::cerr << "  NT signature  : 0x" << std::hex << Signature << std::dec
+	          << (Signature == IMAGE_NT_SIGNATURE ? " (PE, intact)" : " (NOT PE - header mangled)") << "\n";
+
+	if (Signature != IMAGE_NT_SIGNATURE)
+	{
+		std::cerr << "  -> the in-memory PE header is unusable; section-based scanning cannot work\n";
+		return;
+	}
+
+	const int NumSections = static_cast<int>(NtHeaders->FileHeader.NumberOfSections);
+	std::cerr << "  sections      : " << std::dec << NumSections << "\n";
+
+	const PIMAGE_SECTION_HEADER Sections = IMAGE_FIRST_SECTION(NtHeaders);
+
+	for (int i = 0; i < NumSections && i < 0x40; i++)
+	{
+		const IMAGE_SECTION_HEADER* Section = &Sections[i];
+		const char* RawName = reinterpret_cast<const char*>(Section->Name);
+		const std::string_view SectionName(RawName, strnlen(RawName, IMAGE_SIZEOF_SHORT_NAME));
+
+		std::cerr << "    [" << std::dec << i << "] name=\"" << SectionName
+		          << "\" rva=0x" << std::hex << Section->VirtualAddress
+		          << " vsize=0x" << Section->Misc.VirtualSize
+		          << " chars=0x" << Section->Characteristics << std::dec
+		          << ((Section->Characteristics & IMAGE_SCN_MEM_WRITE) != 0 ? " [W]" : "")
+		          << ((Section->Characteristics & IMAGE_SCN_MEM_READ) != 0 ? " [R]" : "")
+		          << "\n";
+	}
 }
 
 

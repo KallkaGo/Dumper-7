@@ -1,3 +1,4 @@
+#include "GenerationRun.h"
 
 #include <iostream>
 #include <fstream>
@@ -102,10 +103,20 @@ bool IsAddressValidGObjects(const uintptr_t Address, const FFixedUObjectArrayLay
 	if (Platform::IsBadReadPtr(ObjectsButDecrypted))
 		return false;
 
-	if (Platform::IsBadReadPtr(ObjectsButDecrypted[5].Object))
+	/*
+	* Validate the slot before reading it. Passing 'ObjectsButDecrypted[5].Object' straight to
+	* IsBadReadPtr checks the pointer's *target* while the argument evaluation itself already
+	* dereferences the (possibly unmapped) slot, which faults before the check can run.
+	*/
+	if (Platform::IsBadReadPtr(&ObjectsButDecrypted[5].Object))
 		return false;
 
-	const uintptr_t FifthObject = reinterpret_cast<uintptr_t>(ObjectsButDecrypted[0x5].Object);
+	void* FifthObjectPtr = ObjectsButDecrypted[5].Object;
+
+	if (Platform::IsBadReadPtr(FifthObjectPtr))
+		return false;
+
+	const uintptr_t FifthObject = reinterpret_cast<uintptr_t>(FifthObjectPtr);
 	const int32 IndexOfFithobject = *reinterpret_cast<int32_t*>(FifthObject + sizeof(void*) + sizeof(int32)); // FifthObject -> InternalIndex
 
 	if (IndexOfFithobject != 0x5)
@@ -172,8 +183,22 @@ bool IsAddressValidGObjects(const uintptr_t Address, const FChunkedFixedUObjectA
 
 void ObjectArray::InitializeFUObjectItem(uint8_t* FirstItemPtr)
 {
+	/*
+	* Probing the stride reads through FirstItemPtr, so a single bad pointer used to fault here and took the
+	* game down with it. Every read is now gated on the protection of the slot itself.
+	*/
+	if (FirstItemPtr == nullptr || Platform::IsBadReadPtr(FirstItemPtr))
+	{
+		std::cerr << "Dumper-7: skipped FUObjectItem probing, 0x" << std::hex << reinterpret_cast<uintptr_t>(FirstItemPtr)
+		          << std::dec << " is not readable.\n" << std::endl;
+		return;
+	}
+
 	for (int i = 0x0; i < 0x20; i += 4)
 	{
+		if (Platform::IsBadReadPtr(FirstItemPtr + i))
+			break;
+
 		if (!Platform::IsBadReadPtr(*reinterpret_cast<uint8_t**>(FirstItemPtr + i)))
 		{
 			FUObjectItemInitialOffset = i;
@@ -183,8 +208,14 @@ void ObjectArray::InitializeFUObjectItem(uint8_t* FirstItemPtr)
 
 	for (int i = FUObjectItemInitialOffset + sizeof(void*); i <= 0x38; i += 4)
 	{
-		void* SecondObject = *reinterpret_cast<uint8**>(FirstItemPtr + i);
-		void* ThirdObject  = *reinterpret_cast<uint8**>(FirstItemPtr + (i * 2) - FUObjectItemInitialOffset);
+		uint8_t* const SecondSlot = FirstItemPtr + i;
+		uint8_t* const ThirdSlot = FirstItemPtr + (i * 2) - FUObjectItemInitialOffset;
+
+		if (Platform::IsBadReadPtr(SecondSlot) || Platform::IsBadReadPtr(ThirdSlot))
+			break;
+
+		void* SecondObject = *reinterpret_cast<uint8**>(SecondSlot);
+		void* ThirdObject = *reinterpret_cast<uint8**>(ThirdSlot);
 
 		if (!Platform::IsBadReadPtr(SecondObject) && !Platform::IsBadReadPtr(*reinterpret_cast<void**>(SecondObject)) &&
 			!Platform::IsBadReadPtr(ThirdObject) && !Platform::IsBadReadPtr(*reinterpret_cast<void**>(ThirdObject)))
@@ -204,6 +235,499 @@ void ObjectArray::InitDecryption(uint8_t* (*DecryptionFunction)(void* ObjPtr), c
 {
 	DecryptPtr = DecryptionFunction;
 	DecryptionLambdaStr = DecryptionLambdaAsStr;
+}
+
+
+namespace
+{
+	/* An address inside this module, used to resolve the module's own handle when unloading. */
+	void DumperModuleAnchor()
+	{
+	}
+
+	struct FGObjectsCandidate
+	{
+		uintptr_t Address = 0;
+		uintptr_t ObjectsPtr = 0;
+		int32 NumElements = 0;
+		int32 MaxElements = 0;
+		int32 NumChunks = 0;
+		int32 MaxChunks = 0;
+		uint32 ItemSize = 0;
+		uint32 ItemInitialOffset = 0;
+		int32 IndexOffset = -1;
+		bool bChunked = true;
+		bool bProven = false;
+		FChunkedFixedUObjectArrayLayout ChunkedLayout;
+		int Score = 0;
+	};
+
+	/* Upper bound on collected candidates, so a wild scan cannot flood the console. */
+	constexpr size_t MaxLooseCandidates = 0x40;
+
+	/* Strides seen across UE builds: FUObjectItem size and the offset of the UObject* inside the item. */
+	struct FFUObjectItemShape
+	{
+		uint32 Size;
+		uint32 ObjectOffset;
+	};
+
+	constexpr FFUObjectItemShape FUObjectItemShapes[] =
+	{
+		{ 0x10, 0x00 },
+		{ 0x18, 0x00 },
+		{ 0x20, 0x00 },
+		{ 0x18, 0x08 },
+		{ 0x10, 0x08 },
+	};
+
+	/*
+	* Returns the offset at which every probed UObject stores its own index, or -1.
+	* UObject keeps that index in one fixed slot, so the slot must hold for all probes at once;
+	* taking the first partial match would let ObjectFlags masquerade as the index field.
+	*/
+	int32 FindSharedSelfIndexOffset(const uintptr_t* ObjectPointers, const int32* ExpectedIndices, const size_t Count)
+	{
+		for (int32 Offset = 0x08; Offset <= 0x20; Offset += 0x04)
+		{
+			bool bMatchesAllProbes = true;
+
+			for (size_t i = 0; i < Count; i++)
+			{
+				if (*reinterpret_cast<const int32*>(ObjectPointers[i] + Offset) != ExpectedIndices[i])
+				{
+					bMatchesAllProbes = false;
+					break;
+				}
+			}
+
+			if (bMatchesAllProbes)
+				return Offset;
+		}
+
+		return -1;
+	}
+
+	/*
+	* Walks Chunk[0] -> FUObjectItem[probe] -> UObject and requires the object's own index field to equal
+	* 'probe' for every probe at a single shared slot, plus a vtable inside a loaded module. Unrelated
+	* memory cannot satisfy that consistently.
+	*/
+	bool ProveChunkedCandidate(const uintptr_t ObjectsPtr, FGObjectsCandidate& Out)
+	{
+		if (ObjectsPtr == 0 || Platform::IsBadReadPtr(ObjectsPtr))
+			return false;
+
+		const uintptr_t FirstChunk = *reinterpret_cast<const uintptr_t*>(ObjectsPtr);
+
+		if (Platform::IsBadReadPtr(FirstChunk))
+			return false;
+
+		constexpr int32 Probes[] = { 0x5, 0x1, 0x11, 0x2 };
+		constexpr size_t ProbeCount = sizeof(Probes) / sizeof(Probes[0]);
+
+		for (const FFUObjectItemShape& Shape : FUObjectItemShapes)
+		{
+			uintptr_t ObjectPointers[ProbeCount] = {};
+			bool bAllProbesReadable = true;
+
+			for (size_t i = 0; i < ProbeCount; i++)
+			{
+				const uintptr_t ItemAddress = FirstChunk + Shape.ObjectOffset + (static_cast<uintptr_t>(Probes[i]) * Shape.Size);
+
+				/* Validate the slot before reading it, for the same reason as in IsAddressValidGObjects. */
+				if (Platform::IsBadReadPtr(reinterpret_cast<const void*>(ItemAddress)))
+				{
+					bAllProbesReadable = false;
+					break;
+				}
+
+				const uintptr_t ObjectAddress = *reinterpret_cast<const uintptr_t*>(ItemAddress);
+
+				if (Platform::IsBadReadPtr(reinterpret_cast<const void*>(ObjectAddress)))
+				{
+					bAllProbesReadable = false;
+					break;
+				}
+
+				/* The index probe reads up to +0x20 inside the object, so that tail must be mapped as well. */
+				if (Platform::IsBadReadPtr(reinterpret_cast<const void*>(ObjectAddress + 0x20)))
+				{
+					bAllProbesReadable = false;
+					break;
+				}
+
+				ObjectPointers[i] = ObjectAddress;
+			}
+
+			if (!bAllProbesReadable)
+				continue;
+
+			const int32 IndexOffset = FindSharedSelfIndexOffset(ObjectPointers, Probes, ProbeCount);
+
+			if (IndexOffset == -1)
+				continue;
+
+			/* A real UObject starts with a vtable pointer that lives inside one of the loaded modules. */
+			const uintptr_t VTable = *reinterpret_cast<const uintptr_t*>(ObjectPointers[0]);
+
+			if (!Platform::IsAddressInProcessRange(VTable))
+				continue;
+
+			Out.ItemSize = Shape.Size;
+			Out.ItemInitialOffset = Shape.ObjectOffset;
+			Out.IndexOffset = IndexOffset;
+			return true;
+		}
+
+		return false;
+	}
+
+	template<typename DecryptFnType>
+	void CollectGObjectsShapedCandidates(std::vector<FGObjectsCandidate>& Out, const char* const ModuleName, DecryptFnType DecryptFn)
+	{
+		auto InspectAddress = [&Out, DecryptFn](void* AddressPointer) -> bool
+		{
+			if (Out.size() >= MaxLooseCandidates)
+				return true;
+
+			const uintptr_t Address = reinterpret_cast<uintptr_t>(AddressPointer);
+
+			for (const FChunkedFixedUObjectArrayLayout& Layout : FChunkedFixedUObjectArrayLayouts)
+			{
+				const int32 MaxElements = *reinterpret_cast<const int32*>(Address + Layout.MaxElementsOffset);
+
+				if (MaxElements <= 0x100 || MaxElements > 0x8000000 || (MaxElements % 0x10) != 0)
+					continue;
+
+				const int32 NumElements = *reinterpret_cast<const int32*>(Address + Layout.NumElementsOffset);
+
+				if (NumElements < 0x100 || NumElements > MaxElements)
+					continue;
+
+				const int32 MaxChunks = *reinterpret_cast<const int32*>(Address + Layout.MaxChunksOffset);
+
+				if (MaxChunks < 0x1 || MaxChunks > 0x10000)
+					continue;
+
+				const int32 NumChunks = *reinterpret_cast<const int32*>(Address + Layout.NumChunksOffset);
+
+				if (NumChunks < 0x1 || NumChunks > MaxChunks)
+					continue;
+
+				const int32 ElementsPerChunk = MaxElements / MaxChunks;
+
+				if (ElementsPerChunk < 0x100 || ElementsPerChunk > 0x200000)
+					continue;
+
+				FGObjectsCandidate Candidate;
+				Candidate.Address = Address;
+				Candidate.ObjectsPtr = reinterpret_cast<uintptr_t>(DecryptFn(*reinterpret_cast<void**>(Address + Layout.ObjectsOffset)));
+				Candidate.MaxElements = MaxElements;
+				Candidate.NumElements = NumElements;
+				Candidate.MaxChunks = MaxChunks;
+				Candidate.NumChunks = NumChunks;
+				Candidate.ChunkedLayout = Layout;
+				Candidate.bProven = ProveChunkedCandidate(Candidate.ObjectsPtr, Candidate);
+				Candidate.Score = Candidate.bProven ? (1000 + (NumElements / 0x1000)) : static_cast<int>(NumElements / 0x10000);
+
+				Out.push_back(Candidate);
+			}
+
+			return false;
+		};
+
+		Platform::IterateWritableSectionsWithCallback(InspectAddress, sizeof(void*), 0x50, ModuleName);
+
+		if (Out.empty())
+		{
+			/* Section headers may be mangled; fall back to the OS view of the module's writable pages. */
+			Platform::IterateWritableMemoryInModuleWithCallback(InspectAddress, sizeof(void*), 0x50, ModuleName);
+		}
+	}
+
+	void PrintGObjectsCandidate(const FGObjectsCandidate& Candidate, const char* const ModuleName)
+	{
+		std::cerr << (Candidate.bProven ? "  [proven] " : "  [shape]  ")
+		          << "offset 0x" << std::hex << Platform::GetOffset(Candidate.Address, ModuleName) << std::dec
+		          << "  objects=0x" << std::hex << Candidate.ObjectsPtr << std::dec
+		          << "  num=" << Candidate.NumElements
+		          << " max=" << Candidate.MaxElements
+		          << " chunks=" << Candidate.NumChunks << "/" << Candidate.MaxChunks << "\n";
+
+		if (Candidate.bProven)
+		{
+			std::cerr << "            itemSize=0x" << std::hex << Candidate.ItemSize
+			          << " itemObjectOffset=0x" << Candidate.ItemInitialOffset
+			          << " uobjectIndexOffset=0x" << Candidate.IndexOffset
+			          << std::dec << "\n";
+		}
+	}
+
+	/* True when [Address, Address + Size) lies inside committed, writable memory of this process. */
+	bool IsRangeWritable(const void* Address, const size_t Size)
+	{
+		if (Address == nullptr || Platform::IsBadReadPtr(Address))
+			return false;
+
+		MEMORY_BASIC_INFORMATION Mbi;
+
+		if (VirtualQuery(Address, &Mbi, sizeof(Mbi)) == 0)
+			return false;
+
+		if ((Mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+			return false;
+
+		if ((Mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+			return false;
+
+		const uintptr_t Start = reinterpret_cast<uintptr_t>(Address);
+		const uintptr_t RegionEnd = reinterpret_cast<uintptr_t>(Mbi.BaseAddress) + Mbi.RegionSize;
+
+		return (Start + Size) <= RegionEnd;
+	}
+
+	/* Raw qword dump of the object-array header, so a mistyped offset is visible instead of fatal. */
+	void PrintHeaderWords(const uint8_t* Address, const size_t Bytes)
+	{
+		std::cerr << "    raw header @ 0x" << std::hex << reinterpret_cast<uintptr_t>(Address) << std::dec << ":\n";
+
+		for (size_t i = 0; i < Bytes; i += 0x10)
+		{
+			const uint8_t* const Row = Address + i;
+
+			if (Platform::IsBadReadPtr(Row) || Platform::IsBadReadPtr(Row + 0x8))
+				break;
+
+			const uint64_t Low = *reinterpret_cast<const uint64_t*>(Row);
+			const uint64_t High = *reinterpret_cast<const uint64_t*>(Row + 0x8);
+
+			std::cerr << std::format("      +0x{:02X}  {:016X}  {:016X}\n", static_cast<unsigned>(i), Low, High);
+		}
+	}
+
+	/*
+	* Verifies a manually configured GObjects address before anything dereferences it. A stale or mistyped
+	* offset used to fault inside InitializeFUObjectItem and take the game process down with it, so the
+	* header, the chunk table and the first item are all checked against memory protection first.
+	* Returns false when the caller should fall back to the automatic scan.
+	*/
+	bool ValidateChunkedArrayAt(uint8_t* Address, const FChunkedFixedUObjectArrayLayout& Layout, const int32 ElementsPerChunk)
+	{
+		std::cerr << "\nDumper-7: verifying [Offsets] GObjectsOffset = 0x" << std::hex << Off::InSDK::ObjArray::GObjects << std::dec << "\n";
+		PrintHeaderWords(Address, 0x20);
+
+		if (!IsRangeWritable(Address, 0x20))
+		{
+			std::cerr << "    -> rejected: the header is not in committed writable memory.\n";
+			return false;
+		}
+
+		const int32 MaxElements = *reinterpret_cast<const int32*>(Address + Layout.MaxElementsOffset);
+		const int32 NumElements = *reinterpret_cast<const int32*>(Address + Layout.NumElementsOffset);
+		const int32 MaxChunks = *reinterpret_cast<const int32*>(Address + Layout.MaxChunksOffset);
+		const int32 NumChunks = *reinterpret_cast<const int32*>(Address + Layout.NumChunksOffset);
+		void* const Objects = *reinterpret_cast<void**>(Address + Layout.ObjectsOffset);
+
+		std::cerr << std::format("    Objects=0x{:016X} NumElements={} MaxElements={} NumChunks={} MaxChunks={}\n",
+		                         reinterpret_cast<uintptr_t>(Objects), NumElements, MaxElements, NumChunks, MaxChunks);
+
+		if (NumElements <= 0x0 || MaxElements < NumElements || MaxChunks <= 0x0 || NumChunks <= 0x0 || NumChunks > MaxChunks)
+		{
+			std::cerr << "    -> rejected: element/chunk counts are not self-consistent.\n";
+			return false;
+		}
+
+		/* Bounds taken from real UE builds; keeps a garbage header from turning the chunk walk into a long loop. */
+		if (MaxChunks > 0x10000 || NumChunks > 0x1000)
+		{
+			std::cerr << "    -> rejected: chunk counts are outside the range any UE build uses.\n";
+			return false;
+		}
+
+		if (ElementsPerChunk > 0x0 && (MaxElements / MaxChunks) != ElementsPerChunk)
+		{
+			std::cerr << std::format("    -> note: MaxElements / MaxChunks is {}, but the configured chunk size is {}.\n",
+			                         MaxElements / MaxChunks, ElementsPerChunk);
+		}
+
+		uint8_t** const ChunkTable = reinterpret_cast<uint8_t**>(ObjectArray::DecryptObjectArrayPointer(Objects));
+
+		if (ChunkTable == nullptr || Platform::IsBadReadPtr(ChunkTable))
+		{
+			std::cerr << std::format("    -> rejected: the chunk table pointer 0x{:016X} is not readable.\n",
+			                         reinterpret_cast<uintptr_t>(ChunkTable));
+			return false;
+		}
+
+		for (int32 ChunkIndex = 0; ChunkIndex < NumChunks; ++ChunkIndex)
+		{
+			if (Platform::IsBadReadPtr(&ChunkTable[ChunkIndex]))
+				break;
+
+			if (Platform::IsBadReadPtr(ChunkTable[ChunkIndex]))
+			{
+				std::cerr << std::format("    -> rejected: chunk {} at 0x{:016X} is not readable.\n",
+				                         ChunkIndex, reinterpret_cast<uintptr_t>(ChunkTable[ChunkIndex]));
+				return false;
+			}
+		}
+
+		if (Platform::IsBadReadPtr(ChunkTable[0]))
+		{
+			std::cerr << "    -> rejected: the first chunk pointer is not readable.\n";
+			return false;
+		}
+
+		const uint8_t* const FirstItem = *reinterpret_cast<uint8_t**>(ChunkTable[0]);
+
+		if (FirstItem == nullptr || Platform::IsBadReadPtr(FirstItem))
+		{
+			std::cerr << std::format("    -> rejected: the first FUObjectItem slot holds 0x{:016X}, which is not a readable UObject.\n",
+			                         reinterpret_cast<uintptr_t>(FirstItem));
+			return false;
+		}
+
+		std::cerr << std::format("    -> accepted: first item 0x{:016X}\n\n", reinterpret_cast<uintptr_t>(FirstItem));
+
+		return true;
+	}
+
+	/* Same verification for the pre-4.21 non-chunked array. */
+	bool ValidateFixedArrayAt(uint8_t* Address, const FFixedUObjectArrayLayout& Layout)
+	{
+		std::cerr << "\nDumper-7: verifying [Offsets] GObjectsOffset = 0x" << std::hex << Off::InSDK::ObjArray::GObjects << std::dec << "\n";
+		PrintHeaderWords(Address, 0x10);
+
+		if (!IsRangeWritable(Address, 0x10))
+		{
+			std::cerr << "    -> rejected: the header is not in committed writable memory.\n";
+			return false;
+		}
+
+		const int32 MaxObjects = *reinterpret_cast<const int32*>(Address + Layout.MaxObjectsOffset);
+		const int32 NumObjects = *reinterpret_cast<const int32*>(Address + Layout.NumObjectsOffset);
+		void* const Objects = *reinterpret_cast<void**>(Address + Layout.ObjectsOffset);
+
+		std::cerr << std::format("    Objects=0x{:016X} NumObjects={} MaxObjects={}\n",
+		                         reinterpret_cast<uintptr_t>(Objects), NumObjects, MaxObjects);
+
+		if (NumObjects <= 0x0 || MaxObjects < NumObjects)
+		{
+			std::cerr << "    -> rejected: object counts are not self-consistent.\n";
+			return false;
+		}
+
+		const uint8_t* const FirstItem = reinterpret_cast<const uint8_t*>(ObjectArray::DecryptObjectArrayPointer(Objects));
+
+		if (FirstItem == nullptr || Platform::IsBadReadPtr(FirstItem))
+		{
+			std::cerr << std::format("    -> rejected: the object table pointer 0x{:016X} is not readable.\n",
+			                         reinterpret_cast<uintptr_t>(FirstItem));
+			return false;
+		}
+
+		std::cerr << "    -> accepted.\n\n";
+
+		return true;
+	}
+}
+
+/*
+* Fallback that runs when the strict validation found nothing. Its thresholds are wide enough for
+* modified object-pool limits, and acceptance depends on the UObject index chain instead of magic bounds.
+*/
+bool ObjectArray::InitFromLooseScan(const char* const ModuleName)
+{
+	std::vector<FGObjectsCandidate> Candidates;
+	CollectGObjectsShapedCandidates(Candidates, ModuleName, DecryptPtr);
+
+	const FGObjectsCandidate* Best = nullptr;
+
+	for (const FGObjectsCandidate& Candidate : Candidates)
+	{
+		if (!Candidate.bProven)
+			continue;
+
+		if (Best == nullptr || Candidate.Score > Best->Score)
+			Best = &Candidate;
+	}
+
+	if (Best == nullptr)
+		return false;
+
+	const int32 ElementsPerChunk = Best->MaxElements / Best->MaxChunks;
+
+	std::cerr << "\nDumper-7: recovered GObjects using loosened validation.\n";
+	PrintGObjectsCandidate(*Best, ModuleName);
+
+	GObjects = reinterpret_cast<uint8*>(Best->Address);
+	Off::InSDK::ObjArray::GObjects = static_cast<int32>(Platform::GetOffset(Best->Address, ModuleName));
+
+	NumElementsPerChunk = static_cast<uint32>(ElementsPerChunk);
+	SizeOfFUObjectItem = Best->ItemSize;
+	FUObjectItemInitialOffset = Best->ItemInitialOffset;
+
+	Off::InSDK::ObjArray::ChunkSize = ElementsPerChunk;
+	Off::InSDK::ObjArray::FUObjectItemSize = static_cast<int32>(Best->ItemSize);
+	Off::InSDK::ObjArray::FUObjectItemInitialOffset = static_cast<int32>(Best->ItemInitialOffset);
+
+	Off::FUObjectArray::bIsChunked = true;
+	Off::FUObjectArray::ChunkedFixedLayout = Best->ChunkedLayout;
+
+	ByIndex = [](void* ObjectsArray, int32 Index, uint32 FUObjectItemSize, uint32 FUObjectItemOffset, uint32 PerChunk) -> void*
+	{
+		if (Index < 0 || Index >= Num())
+			return nullptr;
+
+		const int32 ChunkIndex = Index / PerChunk;
+		const int32 InChunkIdx = Index % PerChunk;
+
+		uint8_t* ChunkPtr = DecryptPtr(*reinterpret_cast<uint8_t**>(ObjectsArray));
+
+		if (Platform::IsBadReadPtr(ChunkPtr))
+			return nullptr;
+
+		uint8_t* Chunk = reinterpret_cast<uint8_t**>(ChunkPtr)[ChunkIndex];
+
+		if (Platform::IsBadReadPtr(Chunk))
+			return nullptr;
+
+		uint8_t* ItemPtr = Chunk + (InChunkIdx * FUObjectItemSize);
+
+		return *reinterpret_cast<void**>(ItemPtr + FUObjectItemOffset);
+	};
+
+	std::cerr << "Overwrote FChunkedFixedUObjectArray GObjects to offset 0x" << std::hex << Off::InSDK::ObjArray::GObjects << std::dec << "\n\n";
+
+	return true;
+}
+
+void ObjectArray::ReportGObjectsDiagnostics(const char* const ModuleName)
+{
+	std::vector<FGObjectsCandidate> Candidates;
+	CollectGObjectsShapedCandidates(Candidates, ModuleName, DecryptPtr);
+
+	std::cerr << "\nDumper-7: GObjects diagnostics\n";
+	Platform::ReportModuleHeaderState(ModuleName);
+
+	if (Candidates.empty())
+	{
+		std::cerr << "  Not a single address matched even the loosened object-array shape.\n"
+		             "  The object array is likely encrypted, or the target module is wrong\n"
+		             "  (see Settings::General::DefaultModuleName / [Offsets] ModuleName).\n";
+		return;
+	}
+
+	std::cerr << "  " << Candidates.size() << " candidate(s):\n";
+
+	for (const FGObjectsCandidate& Candidate : Candidates)
+		PrintGObjectsCandidate(Candidate, ModuleName);
+
+	std::cerr << "\n  Put the correct one into Dumper-7.ini:\n"
+	             "    [Offsets]\n"
+	             "    GObjectsOffset=0x<offset>\n"
+	             "    GObjectsChunked=1\n";
 }
 
 
@@ -266,7 +790,32 @@ void ObjectArray::Init(bool bScanAllMemory, const char* const ModuleName)
 	}
 	else
 	{
-		GObjectsAddress = Platform::IterateSectionWithCallback(Platform::GetSectionInfo(".data"), IsAddressValidGObjects, 0x4, 0x50);
+		/*
+		* A SectionInfo only reports whether it holds any bytes at all, not whether the named section was
+		* actually found, so the result of the scan decides. Packers and protectors rename or merge sections
+		* (every section being called ".std" is common), which leaves the conventional lookup empty.
+		*/
+		const SectionInfo DataSection = Platform::GetSectionInfo(".data", ModuleName);
+
+		if (DataSection.IsValid())
+		{
+			GObjectsAddress = Platform::IterateSectionWithCallback(DataSection, IsAddressValidGObjects, 0x4, 0x50);
+		}
+
+		if (GObjectsAddress == nullptr)
+		{
+			std::cerr << "Dumper-7: nothing usable in \".data\", scanning all writable sections instead.\n\n";
+
+			GObjectsAddress = Platform::IterateWritableSectionsWithCallback(IsAddressValidGObjects, 0x4, 0x50, ModuleName);
+		}
+
+		if (GObjectsAddress == nullptr)
+		{
+			/* Protectors wipe in-memory section headers, in which case the section walk visits nothing at all. */
+			std::cerr << "Dumper-7: section walk found no candidate, asking the OS for writable memory instead.\n\n";
+
+			GObjectsAddress = Platform::IterateWritableMemoryInModuleWithCallback(IsAddressValidGObjects, 0x4, 0x50, ModuleName);
+		}
 	}
 
 
@@ -277,7 +826,7 @@ void ObjectArray::Init(bool bScanAllMemory, const char* const ModuleName)
 			GObjects = static_cast<uint8*>(GObjectsAddress);
 			NumElementsPerChunk = -1;
 
-			Off::InSDK::ObjArray::GObjects = Platform::GetOffset(GObjectsAddress);
+			Off::InSDK::ObjArray::GObjects = Platform::GetOffset(GObjectsAddress, ModuleName);
 
 			std::cerr << "Found FFixedUObjectArray GObjects at offset 0x" << std::hex << Off::InSDK::ObjArray::GObjects << "\n\n";
 
@@ -305,7 +854,7 @@ void ObjectArray::Init(bool bScanAllMemory, const char* const ModuleName)
 			SizeOfFUObjectItem = sizeof(void*) + sizeof(int32) + sizeof(int32);
 			FUObjectItemInitialOffset = 0x0;
 
-			Off::InSDK::ObjArray::GObjects = Platform::GetOffset(GObjectsAddress);
+			Off::InSDK::ObjArray::GObjects = Platform::GetOffset(GObjectsAddress, ModuleName);
 
 			std::cerr << "Found FChunkedFixedUObjectArray GObjects at offset 0x" << std::hex << Off::InSDK::ObjArray::GObjects << "\n\n";
 
@@ -335,27 +884,71 @@ void ObjectArray::Init(bool bScanAllMemory, const char* const ModuleName)
 
 	if (!bScanAllMemory)
 	{
-		ObjectArray::Init(true);
+		/* The retry must keep the module, otherwise a non-default module would be scanned away on the second pass. */
+		ObjectArray::Init(true, ModuleName);
 		return;
 	}
 
 	if (GObjects == nullptr)
 	{
-		std::cerr << "\nGObjects couldn't be found, please overwrite the offset in Generator.cpp.\n\n\n";
-		Sleep(10000);
-		exit(1);
+		std::cerr << "\nGObjects couldn't be found by the strict scan.\n";
+		std::cerr << "Dumper-7: target module: " << (ModuleName != nullptr ? ModuleName : "<main executable>")
+		          << " (base 0x" << std::hex << Platform::GetModuleBase(ModuleName) << std::dec << ")\n\n";
+
+		std::cerr << "Retrying with loosened validation thresholds...\n\n";
+
+		if (ObjectArray::InitFromLooseScan(ModuleName))
+			return;
+
+		ObjectArray::ReportGObjectsDiagnostics(ModuleName);
+
+		std::cerr << "\nGObjects couldn't be found.\n"
+		             "Set [Offsets] GObjectsOffset / GObjectsChunked in Dumper-7.ini, then unload and re-inject.\n\n";
+
+		/*
+		* Stay resident instead of calling exit(). Terminating the process would take the game down with it,
+		* forcing a full restart for every corrected offset or injection timing.
+		*/
+		HMODULE SelfModule = nullptr;
+
+		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                   reinterpret_cast<LPCWSTR>(&DumperModuleAnchor), &SelfModule);
+
+		std::cerr << "Dumper-7 is idle. Press F6 to unload it.\n\n";
+
+		while (true)
+		{
+			if ((GetAsyncKeyState(VK_F6) & 1) != 0 && SelfModule != nullptr)
+			{
+				FreeConsole();
+				FreeLibraryAndExitThread(SelfModule, 0);
+			}
+
+			Sleep(100);
+		}
 	}
 }
 
 void ObjectArray::Init(int32 GObjectsOffset, const FFixedUObjectArrayLayout& ObjectArrayLayout, const char* const ModuleName)
 {
+	const FFixedUObjectArrayLayout& Layout = ObjectArrayLayout.IsValid() ? ObjectArrayLayout : FFixedUObjectArrayLayouts[0];
+
 	GObjects = reinterpret_cast<uint8_t*>(Platform::GetModuleBase(ModuleName) + GObjectsOffset);
 	Off::InSDK::ObjArray::GObjects = GObjectsOffset;
 
-	std::cerr << "GObjects: 0x" << (void*)GObjects << "\n" << std::endl;
+	if (!ValidateFixedArrayAt(GObjects, Layout))
+	{
+		std::cerr << "Dumper-7: [Offsets] GObjectsOffset does not describe a usable FFixedUObjectArray.\n"
+		             "           Falling back to the automatic scan (GObjectsOffset=-1 disables this check,\n"
+		             "           [Diagnostics] DumpGObjectsCandidates=1 lists every candidate).\n\n";
+
+		GObjects = nullptr;
+		ObjectArray::Init(false, ModuleName);
+		return;
+	}
 
 	Off::FUObjectArray::bIsChunked = false;
-	Off::FUObjectArray::FixedLayout = ObjectArrayLayout.IsValid() ? ObjectArrayLayout : FFixedUObjectArrayLayouts[0];
+	Off::FUObjectArray::FixedLayout = Layout;
 
 	ByIndex = [](void* ObjectsArray, int32 Index, uint32 FUObjectItemSize, uint32 FUObjectItemOffset, uint32 PerChunk) -> void*
 	{
@@ -376,11 +969,24 @@ void ObjectArray::Init(int32 GObjectsOffset, const FFixedUObjectArrayLayout& Obj
 
 void ObjectArray::Init(int32 GObjectsOffset, int32 ElementsPerChunk, const FChunkedFixedUObjectArrayLayout& ObjectArrayLayout, const char* const ModuleName)
 {
+	const FChunkedFixedUObjectArrayLayout& Layout = ObjectArrayLayout.IsValid() ? ObjectArrayLayout : FChunkedFixedUObjectArrayLayouts[0];
+
 	GObjects = reinterpret_cast<uint8_t*>(Platform::GetModuleBase(ModuleName) + GObjectsOffset);
 	Off::InSDK::ObjArray::GObjects = GObjectsOffset;
 
+	if (!ValidateChunkedArrayAt(GObjects, Layout, ElementsPerChunk))
+	{
+		std::cerr << "Dumper-7: [Offsets] GObjectsOffset does not describe a usable FChunkedFixedUObjectArray.\n"
+		             "           Falling back to the automatic scan (GObjectsOffset=-1 disables this check,\n"
+		             "           [Diagnostics] DumpGObjectsCandidates=1 lists every candidate).\n\n";
+
+		GObjects = nullptr;
+		ObjectArray::Init(false, ModuleName);
+		return;
+	}
+
 	Off::FUObjectArray::bIsChunked = true;
-	Off::FUObjectArray::ChunkedFixedLayout = ObjectArrayLayout.IsValid() ? ObjectArrayLayout : FChunkedFixedUObjectArrayLayouts[0];
+	Off::FUObjectArray::ChunkedFixedLayout = Layout;
 
 	NumElementsPerChunk = ElementsPerChunk;
 	Off::InSDK::ObjArray::ChunkSize = ElementsPerChunk;
@@ -408,7 +1014,7 @@ void ObjectArray::Init(int32 GObjectsOffset, int32 ElementsPerChunk, const FChun
 
 void ObjectArray::DumpObjects(const fs::path& Path, bool bWithPathname)
 {
-	std::ofstream DumpStream(Path / "GObjects-Dump.txt");
+	GenerationRun::Output DumpStream(Path / "GObjects-Dump.txt");
 
 	DumpStream << "Object dump by Dumper-7\n\n";
 	DumpStream << (!Settings::Generator::GameVersion.empty() && !Settings::Generator::GameName.empty() ? (Settings::Generator::GameVersion + '-' + Settings::Generator::GameName) + "\n\n" : "");
@@ -431,7 +1037,7 @@ void ObjectArray::DumpObjects(const fs::path& Path, bool bWithPathname)
 
 void ObjectArray::DumpObjectsWithProperties(const fs::path& Path, bool bWithPathname)
 {
-	std::ofstream DumpStream(Path / "GObjects-Dump-WithProperties.txt");
+	GenerationRun::Output DumpStream(Path / "GObjects-Dump-WithProperties.txt");
 
 	DumpStream << "Object dump by Dumper-7\n\n";
 	DumpStream << (!Settings::Generator::GameVersion.empty() && !Settings::Generator::GameName.empty() ? (Settings::Generator::GameVersion + '-' + Settings::Generator::GameName) + "\n\n" : "");
