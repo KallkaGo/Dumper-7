@@ -1,3 +1,4 @@
+#include "GenerationRun.h"
 
 #include <iostream>
 #include <string>
@@ -5,6 +6,7 @@
 
 #include "Generators/MappingGenerator.h"
 #include "Managers/PackageManager.h"
+#include "Managers/EnumManager.h"
 #include "Compression/zstd.h"
 
 #include "../Settings.h"
@@ -256,10 +258,10 @@ void MappingGenerator::GeneratePropertyInfo(const PropertyWrapper& Property, std
 	Index += Property.GetArrayDim();
 }
 
-void MappingGenerator::GenerateStruct(const StructWrapper& Struct, std::stringstream& Data, std::stringstream& NameTable)
+bool MappingGenerator::GenerateStruct(const StructWrapper& Struct, std::stringstream& Data, std::stringstream& NameTable)
 {
 	if (!Struct.IsValid())
-		return;
+		return false;
 
 	const int32 StructNameIndex = AddNameToData(NameTable, Struct.GetRawName());
 	WriteToStream(Data, StructNameIndex);
@@ -306,6 +308,8 @@ void MappingGenerator::GenerateStruct(const StructWrapper& Struct, std::stringst
 
 		GeneratePropertyInfo(Member, Data, NameTable, IndexIncrementedByFunction);
 	}
+
+	return true;
 }
 
 void MappingGenerator::GenerateEnum(const EnumWrapper& Enum, std::stringstream& Data, std::stringstream& NameTable)
@@ -328,6 +332,8 @@ std::stringstream MappingGenerator::GenerateFileData()
 	std::stringstream NameData;
 	std::stringstream StructData;
 	std::stringstream EnumData;
+	for (auto* Stream : { &NameData, &StructData, &EnumData })
+		Stream->exceptions(std::ios::badbit | std::ios::failbit);
 
 	uint32 NumEnums = 0x0;
 	uint32 NumStructsAndClasse = 0x0;
@@ -344,7 +350,15 @@ std::stringstream MappingGenerator::GenerateFileData()
 
 		for (int32 EnumIdx : Package.GetEnums())
 		{
-			GenerateEnum(ObjectArray::GetByIndex<UEEnum>(EnumIdx), EnumData, NameData);
+			const UEObject Object = PackageManager::ResolveReflectedObject(EnumIdx, Package.GetIndex(), EClassCastFlags::Enum);
+			if (!Object) continue;
+			if (!EnumManager::GetEnumInfos().contains(EnumIdx))
+			{
+				PackageManager::RecordMissing(EnumIdx, Package.GetIndex(), "missing_enum_metadata");
+				continue;
+			}
+
+			GenerateEnum(Object.Cast<UEEnum>(), EnumData, NameData);
 			NumEnums++;
 		}
 	}
@@ -361,8 +375,12 @@ std::stringstream MappingGenerator::GenerateFileData()
 
 		DependencyManager::OnVisitCallbackType GenerateStructCallback = [&](int32 Index) -> void
 		{
-			GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index), StructData, NameData);
-			NumStructsAndClasse++;
+			const UEObject Object = PackageManager::ResolveReflectedObject(Index, Package.GetIndex(), EClassCastFlags::Struct);
+			if (!Object) return;
+			if (GenerateStruct(Object.Cast<UEStruct>(), StructData, NameData))
+				NumStructsAndClasse++;
+			else
+				PackageManager::RecordMissing(Index, Package.GetIndex(), "invalid_struct");
 		};
 
 		if (Package.HasStructs())
@@ -380,6 +398,7 @@ std::stringstream MappingGenerator::GenerateFileData()
 
 	/* Combine all of the stringstreams into one Data block representing the entire payload of the file */
 	std::stringstream ReturnBuffer;
+	ReturnBuffer.exceptions(std::ios::badbit | std::ios::failbit);
 
 	/* Write Name-count and names */
 	WriteToStream(ReturnBuffer, static_cast<uint32>(NameCounter));
@@ -419,6 +438,7 @@ void MappingGenerator::GenerateFileHeader(StreamType& InUsmap, const std::string
 
 	/* Create a string_view to avoid expensive heap allocation each time we need.str().data() */
 	std::string_view DataView = Data.view();
+	if (DataView.size() > UINT32_MAX) throw GenerationRun::Failure("mapping_too_large");
 	const uint32 UncompressedSize = static_cast<uint32>(DataView.length());
 
 	constexpr auto CompressionMethod = Settings::MappingGenerator::CompressionMethod;
@@ -427,19 +447,15 @@ void MappingGenerator::GenerateFileHeader(StreamType& InUsmap, const std::string
 	WriteToStream(InUsmap, static_cast<uint8>(CompressionMethod));
 
 	size_t CompressedSize = UncompressedSize;
-	void* CompressedBuffer = nullptr;
-
-	switch (CompressionMethod)
+	std::vector<char> Compressed;
+	const char* Payload = DataView.data();
+	if constexpr (CompressionMethod == EUsmapCompressionMethod::ZStandard)
 	{
-	case EUsmapCompressionMethod::ZStandard:
-		CompressedSize = ZSTD_compressBound(UncompressedSize);
-		CompressedBuffer = malloc(CompressedSize);
-		CompressedSize = ZSTD_compress(CompressedBuffer, CompressedSize, DataView.data(), UncompressedSize, ZSTD_maxCLevel());
-		break;
-	default:
-		CompressedBuffer = malloc(CompressedSize);
-		memcpy(CompressedBuffer, DataView.data(), CompressedSize);
-		break;
+		Compressed.resize(ZSTD_compressBound(UncompressedSize));
+		CompressedSize = ZSTD_compress(Compressed.data(), Compressed.size(), Payload, UncompressedSize, ZSTD_maxCLevel());
+		if (ZSTD_isError(CompressedSize) || CompressedSize > UINT32_MAX)
+			throw GenerationRun::Failure("mapping_compression_failed");
+		Payload = Compressed.data();
 	}
 
 	if constexpr (Settings::Debug::bShouldPrintMappingDebugData)
@@ -455,9 +471,7 @@ void MappingGenerator::GenerateFileHeader(StreamType& InUsmap, const std::string
 	WriteToStream(InUsmap, UncompressedSize);
 
 	/* Header is done, now write the payload to the file */
-	InUsmap.write(static_cast<const char*>(CompressedBuffer), static_cast<uint32>(CompressedSize));
-
-	free(CompressedBuffer);
+	InUsmap.write(Payload, CompressedSize);
 }
 
 void MappingGenerator::Generate()
@@ -470,11 +484,10 @@ void MappingGenerator::Generate()
 
 	FileNameHelper::MakeValidFileName(MappingsFileName);
 
-	/* Open the stream as binary data, else ofstream will add \r after numbers that can be interpreted as \n. */
-	std::ofstream UsmapFile(MainFolder / MappingsFileName, std::ios::binary);
-
-	/* Generate the payload of the file, containing all of the names, enums and structs. */
 	std::stringstream FileData = GenerateFileData();
+
+	/* Open the stream as binary data, else ofstream will add \r after numbers that can be interpreted as \n. */
+	GenerationRun::Output UsmapFile(MainFolder / MappingsFileName, std::ios::binary);
 
 	/* Generate the header, and write both header and payload into the file. */
 	GenerateFileHeader(UsmapFile, FileData);

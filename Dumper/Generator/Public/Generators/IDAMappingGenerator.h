@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GenerationRun.h"
 #include "Wrappers/StructWrapper.h"
 #include "Wrappers/EnumWrapper.h"
 #include "Wrappers/MemberWrappers.h"
@@ -16,7 +17,7 @@
 class IDAMappingGenerator
 {
 private:
-    using StreamType = std::ofstream;
+    using StreamType = GenerationRun::Output;
 
 private:
     static inline uint64 NameCounter = 0x0;

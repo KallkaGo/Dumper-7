@@ -927,6 +927,8 @@ void IDAMappingGenerator::Generate()
 	std::stringstream VTableData;
 	std::stringstream ExecFuncData;
 	std::stringstream NamedVarData;
+	for (auto* Stream : { &NameData, &EnumData, &StructData, &VTableData, &ExecFuncData, &NamedVarData })
+		Stream->exceptions(std::ios::badbit | std::ios::failbit);
 
 	uint32_t NumEnums = 0;
 	uint32_t NumStructs = 0;
@@ -944,41 +946,50 @@ void IDAMappingGenerator::Generate()
 		if (Package.IsEmpty())
 			continue;
 
+		const int32 PackageIndex = Package.GetIndex();
 		if (Package.HasEnums())
 		{
 			for (int32 EnumIdx : Package.GetEnums())
 			{
-				GenerateSingleEnum(ObjectArray::GetByIndex<UEEnum>(EnumIdx), EnumData, NameData);
+				const UEObject Object = PackageManager::ResolveReflectedObject(EnumIdx, PackageIndex, EClassCastFlags::Enum);
+				if (!Object)
+				{
+					std::cerr << "Dumper-7: skipped an enum that no longer resolves (#" << EnumIdx << ").\n";
+					continue;
+				}
+
+				GenerateSingleEnum(Object.Cast<UEEnum>(), EnumData, NameData);
 				NumEnums++;
 			}
 		}
 
-		if (Package.HasStructs())
+		// The engine may collect objects after the dependency pass.
+		auto WriteStruct = [&](int32 Index)
 		{
-			const DependencyManager& Structs = Package.GetSortedStructs();
-
-			Structs.VisitAllNodesWithCallback([&](int32 Index) -> void
+			const UEObject Object = PackageManager::ResolveReflectedObject(Index, PackageIndex, EClassCastFlags::Struct);
+			if (!Object)
 			{
-				GenerateSingleStruct(ObjectArray::GetByIndex<UEStruct>(Index), StructData, NameData);
-				NumStructs++;
-			});
-		}
+				std::cerr << "Dumper-7: skipped a struct that no longer resolves (#" << Index << ").\n";
+				return;
+			}
+
+			GenerateSingleStruct(Object.Cast<UEStruct>(), StructData, NameData);
+			NumStructs++;
+		};
+
+		if (Package.HasStructs())
+			Package.GetSortedStructs().VisitAllNodesWithCallback(WriteStruct);
 
 		if (Package.HasClasses())
-		{
-			const DependencyManager& Classes = Package.GetSortedClasses();
-
-			Classes.VisitAllNodesWithCallback([&](int32 Index) -> void
-			{
-				GenerateSingleStruct(ObjectArray::GetByIndex<UEStruct>(Index), StructData, NameData);
-				NumStructs++;
-			});
-		}
+			Package.GetSortedClasses().VisitAllNodesWithCallback(WriteStruct);
 	}
 
 	// Generate exec functions (VTables + class functions)
 	for (UEObject Obj : ObjectArray())
 	{
+		if (!Obj)
+			continue;
+
 		if (Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject))
 		{
 			if (GenerateVTableName(VTableData, NameData, Obj))
@@ -1037,6 +1048,10 @@ void IDAMappingGenerator::Generate()
 	const std::string VTableDataStr = VTableData.str();
 
 	const uint32_t NumExecFunctions = static_cast<uint32_t>(ExecFuncDataStr.size() / sizeof(IDAMappingsLayouts::ExecFunc));
+
+	if (sizeof(IDAMappingsLayouts::IDAMappingsHeader) + NameDataStr.size() + EnumDataStr.size() + StructDataStr.size()
+		+ NamedVarDataStr.size() + VTableDataStr.size() + ExecFuncDataStr.size() > UINT32_MAX)
+		throw GenerationRun::Failure("idmap_too_large");
 
 	// Build header with section offsets
 	IDAMappingsLayouts::IDAMappingsHeader Header{};

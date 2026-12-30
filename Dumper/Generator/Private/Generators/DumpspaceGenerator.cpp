@@ -494,13 +494,17 @@ void DumpspaceGenerator::Generate()
 		*/
 		for (int32 EnumIdx : Package.GetEnums())
 		{
-			DSGen::EnumHolder Enum = GenerateEnum(ObjectArray::GetByIndex<UEEnum>(EnumIdx));
+			const auto Object = PackageManager::ResolveReflectedObject(EnumIdx, Package.GetIndex(), EClassCastFlags::Enum);
+			if (!Object) continue;
+			DSGen::EnumHolder Enum = GenerateEnum(Object.Cast<UEEnum>());
 			DSGen::bakeEnum(Enum);
 		}
 
 		DependencyManager::OnVisitCallbackType GenerateClassOrStructCallback = [&](int32 Index) -> void
 		{
-			DSGen::ClassHolder StructOrClass = GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index));
+			const auto Object = PackageManager::ResolveReflectedObject(Index, Package.GetIndex(), EClassCastFlags::Struct);
+			if (!Object) return;
+			DSGen::ClassHolder StructOrClass = GenerateStruct(Object.Cast<UEStruct>());
 			DSGen::bakeStructOrClass(StructOrClass);
 		};
 

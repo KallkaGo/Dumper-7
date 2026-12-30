@@ -2,6 +2,7 @@
 
 #include <fstream>
 
+#include "GenerationRun.h"
 #include "Unreal/ObjectArray.h"
 #include "Wrappers/MemberWrappers.h"
 #include "Wrappers/EnumWrapper.h"
@@ -63,7 +64,7 @@
 class MappingGenerator
 {
 private:
-    using StreamType = std::ofstream;
+    using StreamType = GenerationRun::Output;
 
 private:
     enum class EUsmapVersion : uint8
@@ -112,7 +113,10 @@ private:
     template<typename InStreamType>
     static void WriteToStream(InStreamType& InStream, const std::stringstream& Data)
     {
-        InStream << Data.rdbuf();
+        // Inserting an empty streambuf sets failbit and loses subsequent section counts.
+        const auto Bytes = Data.view();
+        if (!Bytes.empty())
+            InStream.write(Bytes.data(), static_cast<std::streamsize>(Bytes.size()));
     }
 
 private:
@@ -124,7 +128,7 @@ private:
     static void GeneratePropertyType(UEProperty Property, std::stringstream& Data, std::stringstream& NameTable);
     static void GeneratePropertyInfo(const PropertyWrapper& Property, std::stringstream& Data, std::stringstream& NameTable, int32& Index);
 
-    static void GenerateStruct(const StructWrapper& Struct, std::stringstream& Data, std::stringstream& NameTable);
+    static bool GenerateStruct(const StructWrapper& Struct, std::stringstream& Data, std::stringstream& NameTable);
     static void GenerateEnum(const EnumWrapper& Enum, std::stringstream& Data, std::stringstream& NameTable);
 
     static std::stringstream GenerateFileData();
