@@ -111,6 +111,25 @@ StructInfoHandle StructManager::GetInfo(UEStruct Struct)
 	return Info;
 }
 
+bool StructManager::IsRegistered(UEStruct Struct)
+{
+	if (!Struct || !Struct.GetClass() || !Struct.IsA(EClassCastFlags::Struct))
+		return false;
+
+	const int32 Index = Struct.GetIndex();
+	const auto It = StructInfoOverrides.find(Index);
+	if (It == StructInfoOverrides.end() || !It->second.bLayoutReady)
+		return false;
+
+	const StructInfo& Info = It->second;
+	return Struct.GetAddress() == Info.Source
+		&& Struct.GetClass().GetAddress() == Info.SourceClass
+		&& Struct.GetOuter().GetAddress() == Info.SourceOuter
+		&& Struct.GetFName().GetCompIdx() == Info.NameIndex
+		&& Struct.GetFName().GetNumber() == Info.NameNumber
+		&& Struct.GetSuper().GetAddress() == Info.SourceSuper;
+}
+
 void StructManager::PackageManagerSetCycleForStruct(UEStruct Struct, int32 PackageIndex)
 {
 	StructInfo& Info = RequireRegistered(Struct);

@@ -738,9 +738,12 @@ void IDAMappingGenerator::GenerateSingleEnum(const EnumWrapper& Enum, std::strin
 bool IDAMappingGenerator::GenerateVTableName(std::stringstream& VTableData, std::stringstream& NameData, UEObject DefaultObject)
 {
 	const UEClass Class = DefaultObject.GetClass();
+	if (!Class || !StructManager::IsRegistered(Class))
+		return false;
+
 	const UEClass Super = Class.GetSuper().Cast<UEClass>();
 
-	if (Super && DefaultObject.GetVft() == Super.GetDefaultObject().GetVft())
+	if (Super && Super.GetDefaultObject() && DefaultObject.GetVft() == Super.GetDefaultObject().GetVft())
 		return false;
 
 	IDAMappingsLayouts::NamedVTable Variable;
@@ -806,6 +809,8 @@ void IDAMappingGenerator::GenerateClassFunctions(std::stringstream& ExecFuncData
 			continue;
 
 		const UEFunction Func = WrappedFunc.GetUnrealFunction();
+		if (!StructManager::IsRegistered(Func))
+			continue;
 
 		const std::string MangledName = MangleUFunctionName(Class.GetCppName(), Func.GetValidName());
 		const uint32 Offset = static_cast<uint32>(Platform::GetOffset(Func.GetExecFunction()));
@@ -997,7 +1002,11 @@ void IDAMappingGenerator::Generate()
 		}
 		else if (Obj.IsA(EClassCastFlags::Class))
 		{
-			GenerateClassFunctions(ExecFuncData, NameData, Obj.Cast<UEClass>());
+			const UEClass Class = Obj.Cast<UEClass>();
+			if (!StructManager::IsRegistered(Class))
+				continue;
+
+			GenerateClassFunctions(ExecFuncData, NameData, Class);
 		}
 	}
 

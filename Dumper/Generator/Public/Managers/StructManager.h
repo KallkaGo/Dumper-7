@@ -138,6 +138,7 @@ public:
 	}
 
 	static StructInfoHandle GetInfo(UEStruct Struct);
+	static bool IsRegistered(UEStruct Struct);
 
 	static inline bool IsStructCyclicWithPackage(int32 StructIndex, int32 PackageIndex)
 	{

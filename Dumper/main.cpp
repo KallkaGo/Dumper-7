@@ -192,7 +192,7 @@ DWORD MainThread(HMODULE Module)
 
 	while (true)
 	{
-		if (GetAsyncKeyState(VK_F6) & 1 || Settings::Config::bShouldAutoUnload)
+		if ((GetAsyncKeyState(VK_F6) & 0x8000) != 0 || Settings::Config::bShouldAutoUnload)
 		{
 			std::cerr << "\nUnloaded [Dumper-7]\n";
 
@@ -202,7 +202,7 @@ DWORD MainThread(HMODULE Module)
 			FreeLibraryAndExitThread(Module, Result);
 		}
 
-		Sleep(100);
+		Sleep(50);
 	}
 
 	return 0;
