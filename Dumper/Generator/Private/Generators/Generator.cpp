@@ -1,3 +1,5 @@
+#include "GenerationRun.h"
+#include "Utf8Ini.h"
 
 #include "Generators/Generator.h"
 #include "Managers/StructManager.h"
@@ -10,7 +12,9 @@
 
 #include "Platform.h"
 #include "Json/json.hpp"
+#include "Encoding/UtfN.hpp"
 
+#include <ctime>
 #include <fstream>
 
 inline void InitSettings()
@@ -42,7 +46,51 @@ void Generator::InitEngineCore()
 	/* Multiversus [Unsupported, weird GObjects-struct] */
 	//InitObjectArrayDecryption([](void* ObjPtr) -> uint8* { return reinterpret_cast<uint8*>(uint64(ObjPtr) ^ 0x1B5DEAFD6B4068C); });
 
-	ObjectArray::Init();
+	/*
+	* The module that owns the engine can be overridden through Dumper-7.ini ([Offsets] ModuleName=...).
+	* Several titles keep the engine in a companion DLL while the executable only acts as a loader, and the
+	* GObjects scan is bound to one module.
+	*/
+	const char* const TargetModuleName = Settings::Config::TargetModuleName.empty()
+		? Settings::General::DefaultModuleName
+		: Settings::Config::TargetModuleName.c_str();
+
+	if (Settings::Config::GObjectsOffset >= 0)
+	{
+		/* Offsets and the layout can be supplied by the ini, so an unknown array can be fixed without a rebuild. */
+		FFixedUObjectArrayLayout FixedLayout;
+		FChunkedFixedUObjectArrayLayout ChunkedLayout;
+
+		if (Settings::Config::LayoutObjects != -1)     ChunkedLayout.ObjectsOffset     = Settings::Config::LayoutObjects;
+		if (Settings::Config::LayoutMaxElements != -1) ChunkedLayout.MaxElementsOffset = Settings::Config::LayoutMaxElements;
+		if (Settings::Config::LayoutNumElements != -1) ChunkedLayout.NumElementsOffset = Settings::Config::LayoutNumElements;
+		if (Settings::Config::LayoutMaxChunks != -1)   ChunkedLayout.MaxChunksOffset   = Settings::Config::LayoutMaxChunks;
+		if (Settings::Config::LayoutNumChunks != -1)   ChunkedLayout.NumChunksOffset   = Settings::Config::LayoutNumChunks;
+
+		if (Settings::Config::LayoutObjects != -1)     FixedLayout.ObjectsOffset     = Settings::Config::LayoutObjects;
+		if (Settings::Config::LayoutMaxObjects != -1)  FixedLayout.MaxObjectsOffset  = Settings::Config::LayoutMaxObjects;
+		if (Settings::Config::LayoutNumObjects != -1)  FixedLayout.NumObjectsOffset  = Settings::Config::LayoutNumObjects;
+
+		if (Settings::Config::GObjectsChunkedOverride == 0)
+		{
+			ObjectArray::Init(Settings::Config::GObjectsOffset, FixedLayout, TargetModuleName);
+		}
+		else
+		{
+			const int32 ElementsPerChunk = Settings::Config::GObjectsChunkSize > 0 ? Settings::Config::GObjectsChunkSize : 0x10000;
+
+			ObjectArray::Init(Settings::Config::GObjectsOffset, ElementsPerChunk, ChunkedLayout, TargetModuleName);
+		}
+	}
+	else
+	{
+		ObjectArray::Init(false, TargetModuleName);
+	}
+
+	if (Settings::Config::bDumpGObjectsCandidates)
+	{
+		ObjectArray::ReportGObjectsDiagnostics(TargetModuleName);
+	}
 
 	CALL_PLATFORM_SPECIFIC_FUNCTION(FName::Init);
 
@@ -63,9 +111,11 @@ void Generator::InitEngineCore()
 void Generator::InitInternal()
 {
 	// Initialize PackageManager with all packages, their names, structs, classes enums, functions and dependencies
+	GenerationRun::Enter("collection");
 	PackageManager::Init();
 
 	// Initialize StructManager with all structs and their names
+	GenerationRun::Enter("layout");
 	StructManager::Init();
 	
 	// Initialize EnumManager with all enums and their names
@@ -75,6 +125,7 @@ void Generator::InitInternal()
 	MemberManager::Init();
 
 	// Post-Initialize PackageManager after StructManager has been initialized. 'PostInit()' handles Cyclic-Dependencies detection
+	GenerationRun::Enter("cycles");
 	PackageManager::PostInit();
 }
 
@@ -107,41 +158,84 @@ void FetchGameNameAndVersion()
 	}
 }
 
+namespace
+{
+	fs::path GetTimestampedFolderName()
+	{
+		wchar_t Path[MAX_PATH] = {};
+		const DWORD Length = GetModuleFileNameW(nullptr, Path, MAX_PATH);
+		fs::path Name = Length && Length < MAX_PATH ? fs::path(Path).stem() : fs::path(L"UE");
+
+		const std::time_t Now = std::time(nullptr);
+		std::tm LocalTime = {};
+		localtime_s(&LocalTime, &Now);
+		char Timestamp[32] = {};
+		std::strftime(Timestamp, sizeof(Timestamp), "_%Y%m%d_%H%M%S", &LocalTime);
+		Name += Timestamp;
+		return Name;
+	}
+
+	fs::path CreateFreshFolder(const fs::path& Base)
+	{
+		// Claim the directory at creation time, including when two runs start in the same second.
+		fs::path Candidate = Base;
+		for (unsigned Suffix = 1; !fs::create_directories(Candidate); ++Suffix)
+		{
+			Candidate = Base;
+			Candidate += "_" + std::to_string(Suffix);
+		}
+		return Candidate;
+	}
+
+	fs::path CreateFolderWithBackup(const fs::path& Folder, bool bUniqueBackup)
+	{
+		if (fs::create_directories(Folder))
+			return Folder;
+
+		const std::string TimeSuffix = "_" + std::to_string(std::time(nullptr));
+		fs::path Backup = Folder;
+		Backup += bUniqueBackup ? TimeSuffix : "_OLD";
+
+		if (!fs::exists(Backup))
+		{
+			std::error_code Error;
+			fs::rename(Folder, Backup, Error);
+			if (!Error)
+			{
+				std::cerr << "Backed up to: " << UtfN::WStringToString(Backup.native()) << "\n";
+				return CreateFreshFolder(Folder);
+			}
+			std::cerr << "Could not back up the previous folder: " << Error.message() << "\n";
+		}
+
+		// A locked directory or an existing backup must not cost the previous run its files.
+		fs::path Alternate = Folder;
+		Alternate += TimeSuffix;
+		return CreateFreshFolder(Alternate);
+	}
+}
+
 bool Generator::SetupDumperFolder()
 {
 	try
 	{
-		std::string FolderName = (Settings::Generator::GameVersion + '-' + Settings::Generator::GameName);
-		FileNameHelper::MakeValidFileName(FolderName);
-
-		DumperFolder = fs::path(Settings::Generator::SDKGenerationPath) / FolderName;
-		if (fs::exists(DumperFolder))
+		const fs::path Root = Utf8Ini::ToPath(Settings::Generator::SDKGenerationPath);
+		if (Settings::Generator::bUseTimestampedOutputFolders)
 		{
-			fs::path OldFolder = DumperFolder;
-
-			if (Settings::Generator::bCreateUniqueBackups)
-			{
-				std::time_t Now = std::time(nullptr);
-				OldFolder += ("_" + std::to_string(Now));
-			}
-			else
-			{
-				OldFolder += "_OLD";
-			}
-
-			std::cerr << "Folder already exists. Backing up to: " << OldFolder.generic_string() << "\n";
-
-			fs::remove_all(OldFolder);
-			fs::rename(DumperFolder, OldFolder);
+			DumperFolder = CreateFreshFolder(Root / GetTimestampedFolderName());
 		}
-
-		fs::create_directories(DumperFolder);
+		else
+		{
+			std::string FolderName = Settings::Generator::GameVersion + '-' + Settings::Generator::GameName;
+			FileNameHelper::MakeValidFileName(FolderName);
+			DumperFolder = CreateFolderWithBackup(Root / FolderName, Settings::Generator::bCreateUniqueBackups);
+		}
+		std::cerr << "Output folder: " << UtfN::WStringToString(DumperFolder.native()) << "\n";
 	}
 	catch (const std::filesystem::filesystem_error& fe)
 	{
 		std::cerr << "Could not create required folders! Info: \n";
-		std::cerr << fe.what() << std::endl;
-		return false;
+		throw GenerationRun::Failure(std::format("directory_creation file={} code={}", GenerationRun::Field(fe.path1()), fe.code().value()));
 	}
 
 	return true;
@@ -161,19 +255,8 @@ bool Generator::SetupFolders(std::string& FolderName, fs::path& OutFolder, std::
 
 	try
 	{
-		OutFolder = DumperFolder / FolderName;
+		OutFolder = CreateFolderWithBackup(DumperFolder / FolderName, false);
 		OutSubFolder = OutFolder / SubfolderName;
-				
-		if (fs::exists(OutFolder))
-		{
-			fs::path Old = OutFolder.generic_string() + "_OLD";
-
-			fs::remove_all(Old);
-
-			fs::rename(OutFolder, Old);
-		}
-
-		fs::create_directories(OutFolder);
 
 		if (!SubfolderName.empty())
 			fs::create_directories(OutSubFolder);
@@ -181,8 +264,7 @@ bool Generator::SetupFolders(std::string& FolderName, fs::path& OutFolder, std::
 	catch (const std::filesystem::filesystem_error& fe)
 	{
 		std::cerr << "Could not create required folders! Info: \n";
-		std::cerr << fe.what() << std::endl;
-		return false;
+		throw GenerationRun::Failure(std::format("directory_creation file={} code={}", GenerationRun::Field(fe.path1()), fe.code().value()));
 	}
 
 	return true;
@@ -224,6 +306,6 @@ void DumpEditorOnlyMetadata(const fs::path& DumperFolder)
 		}
 	}
 
-	std::ofstream MetadataFile(DumperFolder / "Metadata.json");
+	GenerationRun::Output MetadataFile(DumperFolder / "Metadata.json");
 	MetadataFile << MetadataJson.dump(4);
 }

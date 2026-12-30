@@ -1,3 +1,4 @@
+#include "GenerationRun.h"
 #include "DSGen.h"
 
 #include <fstream>
@@ -203,7 +204,7 @@ void DSGen::dump()
 			j["credit"] = credit;
 		}
 
-		std::ofstream file(directory / fileName);
+		GenerationRun::Output file(directory / fileName);
 		file << j.dump(-1, ' ', false, nlohmann::detail::error_handler_t::replace);
 	};
 

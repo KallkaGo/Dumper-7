@@ -26,7 +26,58 @@ namespace Settings
 		/* Whether to unload the dumper after generation instead of waiting for F6. */
 		inline bool bShouldAutoUnload = false;
 
+		/*
+		* Manual engine-core overrides, read from the [Offsets] / [ObjArrayLayout] / [Diagnostics]
+		* sections of Dumper-7.ini. They exist so that a modified or unknown object-array layout
+		* can be handled without recompiling the dumper.
+		*/
+
+		/* Name of the module that owns GObjects. Empty = main executable (Settings::General::DefaultModuleName). */
+		inline std::string TargetModuleName = "";
+
+		/* Offset of GObjects relative to TargetModuleName's base. -1 = scan for it. */
+		inline int32 GObjectsOffset = -1;
+
+		/* Number of elements per chunk. -1 = engine default (0x10000). Only used for chunked arrays. */
+		inline int32 GObjectsChunkSize = -1;
+
+		/* -1 = auto (chunked), 0 = force FFixedUObjectArray, 1 = force FChunkedFixedUObjectArray */
+		inline int GObjectsChunkedOverride = -1;
+
+		/* FChunkedFixedUObjectArray field offsets. -1 keeps the matching hardcoded layout. */
+		inline int32 LayoutObjects = -1;
+		inline int32 LayoutMaxElements = -1;
+		inline int32 LayoutNumElements = -1;
+		inline int32 LayoutMaxChunks = -1;
+		inline int32 LayoutNumChunks = -1;
+
+		/* FFixedUObjectArray field offsets. -1 keeps the matching hardcoded layout. */
+		inline int32 LayoutMaxObjects = -1;
+		inline int32 LayoutNumObjects = -1;
+
+		/* Prints loosened GObjects candidates when the regular scan fails. */
+		inline bool bDumpGObjectsCandidates = false;
+
+		/* SilverPalace AES key collection (ported from Backlane's AesKeys plugin). */
+		inline bool bAesKeysEnabled = false;
+
+		/* Game root scanned recursively for .pak/.utoc. Empty = derive from the client executable. */
+		inline std::string AesKeysRoot = "";
+
+		/* Output directory for aes-keys.json / aes-report.json / missing-keys.csv / container-listing.json. Empty = <SDKGenerationPath>/AesKeys. */
+		inline std::string AesKeysOutputPath = "";
+
+		/* Stream container-listing.json alongside aes-report.json after verifying .pak/.utoc containers. */
+		inline bool bAesKeysExportListing = false;
+
+		/* Include unencrypted .pak/.utoc containers in container-listing.json. */
+		inline bool bAesKeysIncludeUnencrypted = false;
+
+		/* UTF-8 path of the configuration file loaded for the current run, if any. */
+		inline std::string ActiveConfigPath = "";
+
 		void Load(void* Module = nullptr);
+		void LoadEngineCoreOverrides(const char* const ConfigPath);
 		void DelayDumperStart();
 	};
 
@@ -47,7 +98,10 @@ namespace Settings
 
 		inline std::string SDKGenerationPath = "C:/Dumper-7";
 
-		/* Whether to use a timestamp suffix for backup folders instead of "_OLD", allowing unlimited backups */
+		/* Keep each run in its own <process>_YYYYMMDD_HHMMSS folder. */
+		constexpr bool bUseTimestampedOutputFolders = true;
+
+		/* When using the legacy <version>-<game> folder, suffix its backup with a timestamp instead of "_OLD". */
 		inline bool bCreateUniqueBackups = false;
 	}
 

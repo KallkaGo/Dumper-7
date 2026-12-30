@@ -2,6 +2,7 @@
 
 #include <filesystem>
 
+#include "GenerationRun.h"
 #include "Unreal/ObjectArray.h"
 #include "Managers/DependencyManager.h"
 #include "Managers/MemberManager.h"
@@ -64,8 +65,9 @@ public:
         if (DumperFolder.empty())
         {
             if (!SetupDumperFolder())
-                return;
+                throw GenerationRun::Failure("directory_creation");
 
+            GenerationRun::BeginOutput(DumperFolder);
             if (!bDumpedGObjects)
             {
                 bDumpedGObjects = true;
@@ -83,7 +85,7 @@ public:
         }
 
         if (!SetupFolders(GeneratorType::MainFolderName, GeneratorType::MainFolder, GeneratorType::SubfolderName, GeneratorType::Subfolder))
-            return;
+            throw GenerationRun::Failure("directory_creation");
 
         GeneratorType::InitPredefinedMembers();
         GeneratorType::InitPredefinedFunctions();
@@ -91,5 +93,6 @@ public:
         MemberManager::SetPredefinedMemberLookupPtr(&GeneratorType::PredefinedMembers);
 
         GeneratorType::Generate();
+        GenerationRun::Check();
     };
 };

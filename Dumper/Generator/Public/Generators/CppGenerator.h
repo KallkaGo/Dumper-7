@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "GenerationRun.h"
 #include "Managers/DependencyManager.h"
 #include "Managers/StructManager.h"
 #include "Managers/MemberManager.h"
@@ -75,7 +76,7 @@ public:
     friend class CppGeneratorAccessor;
 
 private:
-    using StreamType = std::ofstream;
+    using StreamType = GenerationRun::Output;
 
 public:
     static inline PredefinedMemberLookupMapType PredefinedMembers;

@@ -1985,7 +1985,7 @@ void CppGenerator::Generate()
 		/* Create files and handles namespaces and includes */
 		if (Package.HasClasses())
 		{
-			ClassesFile = StreamType(Subfolder / (U8FileName + u8"_classes.hpp"));
+			ClassesFile.open(Subfolder / (U8FileName + u8"_classes.hpp"));
 
 			if (!ClassesFile.is_open())
 				std::cerr << "Error opening file \"" << (FileName + "_classes.hpp") << "\"" << std::endl;
@@ -1998,7 +1998,7 @@ void CppGenerator::Generate()
 
 		if (Package.HasStructs() || Package.HasEnums())
 		{
-			StructsFile = StreamType(Subfolder / (U8FileName + u8"_structs.hpp"));
+			StructsFile.open(Subfolder / (U8FileName + u8"_structs.hpp"));
 
 			if (!StructsFile.is_open())
 				std::cerr << "Error opening file \"" << (FileName + "_structs.hpp") << "\"" << std::endl;
@@ -2011,7 +2011,7 @@ void CppGenerator::Generate()
 
 		if (Package.HasParameterStructs())
 		{
-			ParametersFile = StreamType(Subfolder / (U8FileName + u8"_parameters.hpp"));
+			ParametersFile.open(Subfolder / (U8FileName + u8"_parameters.hpp"));
 
 			if (!ParametersFile.is_open())
 				std::cerr << "Error opening file \"" << (FileName + "_parameters.hpp") << "\"" << std::endl;
@@ -2021,7 +2021,7 @@ void CppGenerator::Generate()
 
 		if (Package.HasFunctions())
 		{
-			FunctionsFile = StreamType(Subfolder / (U8FileName + u8"_functions.cpp"));
+			FunctionsFile.open(Subfolder / (U8FileName + u8"_functions.cpp"));
 
 			if (!FunctionsFile.is_open())
 				std::cerr << "Error opening file \"" << (FileName + "_functions.cpp") << "\"" << std::endl;
