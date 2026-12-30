@@ -9,7 +9,7 @@
 
 namespace PackageManagerUtils
 {
-	std::unordered_set<int32> GetDependencies(UEStruct Struct, int32 StructIndex);
+	std::unordered_set<int32> GetDependencies(UEStruct Struct, int32 StructIndex, std::vector<int32>* Direct = nullptr);
 }
 
 class PackageInfoHandle;
@@ -221,6 +221,21 @@ private:
 	/* Map containing infos on all Packages. Implemented due to information missing in the Unreal's reflection system (PackageSize). */
 	static inline OverrideMaptType PackageInfos;
 
+	struct ReflectedObjectIdentity
+	{
+		const void* Address;
+		const void* Class;
+		const void* Outer;
+		int32 NameIndex;
+		uint32 NameNumber;
+		int32 PackageIndex;
+	};
+
+	static inline std::unordered_set<int32> RequiredIndices;
+	// Only base types and direct struct fields of non-class structs require cycle marks.
+	static inline std::unordered_map<int32, std::vector<int32>> CycleTargets;
+	static inline std::unordered_map<int32, ReflectedObjectIdentity> ReflectedObjects;
+
 	/* Count to track how often the PackageInfos was iterated. Allows for up to 2^64 iterations of this list. */
 	static inline uint64 CurrentIterationHitCount = 0x0;
 
@@ -243,6 +258,8 @@ private:
 public:
 	static void Init();
 	static void PostInit();
+	static void RecordMissing(int32 Index, int32 PackageIndex, const char* Reason);
+	static UEObject ResolveReflectedObject(int32 Index, int32 PackageIndex, EClassCastFlags RequiredType);
 
 private:
 	static inline const StringEntry& GetPackageName(const PackageInfo& Info)

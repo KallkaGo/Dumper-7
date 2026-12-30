@@ -29,6 +29,7 @@ private:
 	std::unordered_map<int32, IndexDependencyInfo> AllDependencies;
 
 	/* Count to track how often the Dependency-List was iterated. Allows for up to 2^64 iterations of this list. */
+	mutable bool Validated = false;
 	mutable uint64 CurrentIterationHitCount = 0x0;
 
 public:
@@ -37,7 +38,7 @@ public:
 	DependencyManager(int32 ObjectToTrack);
 
 private:
-	void VisitIndexAndDependencies(int32 Index, OnVisitCallbackType Callback) const;
+	void VisitIndexAndDependencies(int32 Index, const OnVisitCallbackType& Callback, int32 From) const;
 
 public:
 	void SetExists(const int32 DepedantIdx);
@@ -47,6 +48,7 @@ public:
 	void SetDependencies(const int32 DepedantIdx, std::unordered_set<int32>&& Dependencies);
 
 	size_t GetNumEntries() const;
+	void Validate() const;
 
 	void VisitIndexAndDependenciesWithCallback(int32 Index, OnVisitCallbackType Callback) const;
 	void VisitAllNodesWithCallback(OnVisitCallbackType Callback) const;

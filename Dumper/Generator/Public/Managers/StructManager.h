@@ -27,6 +27,15 @@ struct StructInfo
 {
 	HashStringTableIndex Name;
 
+	// A slot can be reused between registration and the layout pass.
+	const void* Source = nullptr;
+	const void* SourceClass = nullptr;
+	const void* SourceOuter = nullptr;
+	const void* SourceSuper = nullptr;
+	int32 NameIndex = 0;
+	uint32 NameNumber = 0;
+	bool bLayoutReady = false;
+
 	/* End of the last member-variable of this struct, used to calculate implicit trailing padding */
 	int32 LastMemberEnd = 0x0;
 
@@ -38,7 +47,7 @@ struct StructInfo
 
 
 	/* Whether alignment should be explicitly specified with 'alignas(Alignment)' */
-	bool bUseExplicitAlignment;
+	bool bUseExplicitAlignment = false;
 
 	/* Whether this struct has child-structs for which the compiler places members in this structs' trailing padding, see example above (line 9) */
 	bool bHasReusedTrailingPadding = false;
@@ -47,7 +56,7 @@ struct StructInfo
 	bool bIsFinal = true;
 
 	/* Whether this struct is in a package that has cyclic dependencies. Actual index of cyclic package is stored in StructManager::CyclicStructsAndPackages */
-	bool bIsPartOfCyclicPackage;
+	bool bIsPartOfCyclicPackage = false;
 };
 
 class StructManager;
@@ -55,7 +64,7 @@ class StructManager;
 class StructInfoHandle
 {
 private:
-	const StructInfo* Info;
+	const StructInfo* Info = nullptr;
 
 public:
 	StructInfoHandle() = default;
@@ -99,6 +108,8 @@ private:
 private:
 	static void InitAlignmentsAndNames();
 	static void InitSizesAndIsFinal();
+	static void InitStructNameAndAlignment(UEStruct Struct, StructInfo& Info);
+	static StructInfo& RequireRegistered(UEStruct Struct);
 
 public:
 	static void Init();
@@ -126,13 +137,7 @@ public:
 		return UniqueNameTable[NameIndex].GetName();
 	}
 
-	static inline StructInfoHandle GetInfo(const UEStruct Struct)
-	{
-		if (!Struct)
-			return {};
-
-		return StructInfoOverrides.at(Struct.GetIndex());
-	}
+	static StructInfoHandle GetInfo(UEStruct Struct);
 
 	static inline bool IsStructCyclicWithPackage(int32 StructIndex, int32 PackageIndex)
 	{
@@ -148,14 +153,6 @@ public:
 	* 
 	* Marks StructInfo as 'bIsPartOfCyclicPackage = true' and adds struct to 'CyclicStructsAndPackages'
 	*/
-	static inline void PackageManagerSetCycleForStruct(int32 StructIndex, int32 PackageIndex)
-	{
-		StructInfo& Info = StructInfoOverrides.at(StructIndex);
-
-		Info.bIsPartOfCyclicPackage = true;
-
-
-		CyclicStructsAndPackages[StructIndex].insert(PackageIndex);
-	}
+	static void PackageManagerSetCycleForStruct(UEStruct Struct, int32 PackageIndex);
 };
 

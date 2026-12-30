@@ -1,6 +1,9 @@
+#include "GenerationRun.h"
 #include "Unreal/ObjectArray.h"
 
 #include "Managers/PackageManager.h"
+
+#include <stdexcept>
 
 /* Required for marking cyclic-headers in the StructManager */
 #include "Managers/StructManager.h"
@@ -122,11 +125,35 @@ void PackageInfoHandle::ErasePackageDependencyFromClasses(int32 Package) const
 
 namespace PackageManagerUtils
 {
+	static UEStruct RequireStruct(UEStruct Struct)
+	{
+		if (!Struct || !Struct.GetClass() || !Struct.IsA(EClassCastFlags::Struct))
+			throw GenerationRun::Failure("Missing or invalid structure in package dependencies");
+		return Struct;
+	}
+
+	static UEStruct RequirePropertyStruct(UEProperty Property)
+	{
+		return RequireStruct(Property.Cast<UEStructProperty>().GetUnderlayingStruct());
+	}
+
+	static UEObject RequireDependency(int32 Index)
+	{
+		const UEObject Object = ObjectArray::GetByIndex(Index);
+		if (!Object || Object.GetIndex() != Index || !Object.GetClass()
+			|| (!Object.IsA(EClassCastFlags::Struct) && !Object.IsA(EClassCastFlags::Enum)))
+			throw GenerationRun::Failure(std::format("Invalid property dependency #{}", Index));
+		return Object;
+	}
+
 	void GetPropertyDependency(UEProperty Prop, std::unordered_set<int32>& Store)
 	{
+		if (!Prop)
+			throw GenerationRun::Failure("Missing property in package dependencies");
+
 		if (Prop.IsA(EClassCastFlags::StructProperty))
 		{
-			Store.insert(Prop.Cast<UEStructProperty>().GetUnderlayingStruct().GetIndex());
+			Store.insert(RequirePropertyStruct(Prop).GetIndex());
 		}
 		else if (Prop.IsA(EClassCastFlags::EnumProperty))
 		{
@@ -170,7 +197,7 @@ namespace PackageManagerUtils
 		}
 	}
 
-	std::unordered_set<int32> GetDependencies(UEStruct Struct, int32 StructIndex)
+	std::unordered_set<int32> GetDependencies(UEStruct Struct, int32 StructIndex, std::vector<int32>* Direct)
 	{
 		std::unordered_set<int32> Dependencies;
 
@@ -179,6 +206,8 @@ namespace PackageManagerUtils
 		for (UEProperty Property : Struct.GetProperties())
 		{
 			GetPropertyDependency(Property, Dependencies);
+			if (Direct && Property.IsA(EClassCastFlags::StructProperty))
+				Direct->push_back(RequirePropertyStruct(Property).GetIndex());
 		}
 
 		Dependencies.erase(StructIdx);
@@ -190,7 +219,7 @@ namespace PackageManagerUtils
 	{
 		for (int32 Dependency : Dependencies)
 		{
-			const int32 PackageIdx = ObjectArray::GetByIndex(Dependency).GetPackageIndex();
+			const int32 PackageIdx = RequireDependency(Dependency).GetPackageIndex();
 
 
 			if (bAllowToIncludeOwnPackage || PackageIdx != StructPackageIdx)
@@ -206,7 +235,7 @@ namespace PackageManagerUtils
 	{
 		for (int32 Dependency : Dependencies)
 		{
-			UEObject DependencyObject = ObjectArray::GetByIndex(Dependency);
+			UEObject DependencyObject = RequireDependency(Dependency);
 
 			if (!DependencyObject.IsA(EClassCastFlags::Enum))
 				continue;
@@ -228,7 +257,7 @@ namespace PackageManagerUtils
 
 		for (int32 DependencyStructIdx : Dependenies)
 		{
-			UEObject Obj = ObjectArray::GetByIndex(DependencyStructIdx);
+			UEObject Obj = RequireDependency(DependencyStructIdx);
 
 			if (Obj.GetPackageIndex() == StructPackageIndex && !Obj.IsA(EClassCastFlags::Enum))
 				TempSet.insert(DependencyStructIdx);
@@ -240,11 +269,19 @@ namespace PackageManagerUtils
 
 void PackageManager::InitDependencies()
 {
+	struct Reference
+	{
+		int32 Owner, Target, Package;
+		const void* Address;
+		const char* Reason;
+	};
+	std::vector<Reference> References;
+	std::unordered_map<int32, std::string> Names;
 	// Collects all packages required to compile this file
 
 	for (auto Obj : ObjectArray())
 	{
-		if (Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject))
+		if (!Obj || !Obj.GetClass() || Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject))
 			continue;
 
 		int32 CurrentPackageIdx = Obj.GetPackageIndex();
@@ -254,6 +291,15 @@ void PackageManager::InitDependencies()
 
 		const bool bIsFunction = Obj.IsA(EClassCastFlags::Function);
 		const bool bIsEnum = Obj.IsA(EClassCastFlags::Enum);
+
+		if ((bIsStruct && !bIsFunction) || bIsEnum)
+		{
+			const FName Name = Obj.GetFName();
+			ReflectedObjects.try_emplace(Obj.GetIndex(), ReflectedObjectIdentity{
+				Obj.GetAddress(), Obj.GetClass().GetAddress(), Obj.GetOuter().GetAddress(),
+				Name.GetCompIdx(), Name.GetNumber(), CurrentPackageIdx
+			});
+		}
 
 		if (bIsStruct && !bIsFunction)
 		{
@@ -268,9 +314,16 @@ void PackageManager::InitDependencies()
 			DependencyListType& PackageDependencyList = bIsClass ? Info.PackageDependencies.ClassesDependencies : Info.PackageDependencies.StructsDependencies;
 			DependencyManager& ClassOrStructDependencyList = bIsClass ? Info.ClassesSorted : Info.StructsSorted;
 
-			std::unordered_set<int32> Dependencies = PackageManagerUtils::GetDependencies(ObjAsStruct, StructIdx);
+			std::unordered_set<int32> Dependencies = PackageManagerUtils::GetDependencies(ObjAsStruct, StructIdx, bIsClass ? nullptr : &CycleTargets[StructIdx]);
 
 			ClassOrStructDependencyList.SetExists(StructIdx);
+			Names.emplace(StructIdx, Obj.GetValidName());
+			auto Require = [&](UEObject Target, const char* Reason)
+			{
+				References.push_back({StructIdx, Target.GetIndex(), Target.GetPackageIndex(), Target.GetAddress(), Reason});
+				RequiredIndices.insert(Target.GetIndex());
+			};
+			for (int32 Index : Dependencies) Require(PackageManagerUtils::RequireDependency(Index), "missing_member");
 
 			PackageManagerUtils::SetPackageDependencies(PackageDependencyList, Dependencies, StructPackageIdx, bIsClass);
 
@@ -280,6 +333,8 @@ void PackageManager::InitDependencies()
 			/* for both struct and class */
 			if (UEStruct Super = ObjAsStruct.GetSuper())
 			{
+				Require(Super, "missing_parent");
+				CycleTargets[StructIdx].push_back(Super.GetIndex());
 				const int32 SuperPackageIdx = Super.GetPackageIndex();
 
 				if (SuperPackageIdx == StructPackageIdx)
@@ -305,6 +360,7 @@ void PackageManager::InitDependencies()
 					if (Iface.bImplementedByK2 || !Iface.InterfaceClass)
 						continue;
 
+					Require(Iface.InterfaceClass, "missing_interface");
 					const int32 IfacePackageIdx = Iface.InterfaceClass.GetPackageIndex();
 
 					if (IfacePackageIdx == StructPackageIdx)
@@ -335,6 +391,7 @@ void PackageManager::InitDependencies()
 				const int32 FuncPackageIndex = Func.GetPackageIndex();
 
 				/* Add dependencies to ParamDependencies and add enums only to class dependencies (forwarddeclaration of enum classes defaults to int) */
+				for (int32 Index : ParamDependencies) Require(PackageManagerUtils::RequireDependency(Index), "missing_parameter");
 				PackageManagerUtils::SetPackageDependencies(Info.PackageDependencies.ParametersDependencies, ParamDependencies, FuncPackageIndex, true);
 				PackageManagerUtils::AddEnumPackageDependencies(Info.PackageDependencies.ClassesDependencies, ParamDependencies, FuncPackageIndex, true);
 			}
@@ -363,6 +420,7 @@ void PackageManager::InitDependencies()
 
 						const int32 FuncPackageIndex = Func.GetPackageIndex();
 						std::unordered_set<int32> ParamDependencies = PackageManagerUtils::GetDependencies(Func, Func.GetIndex());
+						for (int32 Index : ParamDependencies) Require(PackageManagerUtils::RequireDependency(Index), "missing_parameter");
 						PackageManagerUtils::SetPackageDependencies(Info.PackageDependencies.ParametersDependencies, ParamDependencies, FuncPackageIndex, true);
 						PackageManagerUtils::AddEnumPackageDependencies(Info.PackageDependencies.ClassesDependencies, ParamDependencies, FuncPackageIndex, true);
 
@@ -384,13 +442,65 @@ void PackageManager::InitDependencies()
 			Info.Enums.push_back(Obj.GetIndex());
 		}
 	}
+	GenerationRun::Enter("dependency_validation");
+	InitNames();
+	for (const auto& Ref : References)
+	{
+		const auto It = ReflectedObjects.find(Ref.Target);
+		if (It == ReflectedObjects.end() || It->second.PackageIndex != Ref.Package || It->second.Address != Ref.Address)
+		{
+			const int32 OwnerPackage = ReflectedObjects.at(Ref.Owner).PackageIndex;
+			throw GenerationRun::Failure(std::format("{} package={} package_index={} child={} child_index={} required_index={} required_package={} required_name=unknown",
+				Ref.Reason, GetName(OwnerPackage), OwnerPackage, Names.at(Ref.Owner), Ref.Owner, Ref.Target, Ref.Package));
+		}
+	}
+}
+
+void PackageManager::RecordMissing(int32 Index, int32 PackageIndex, const char* Reason)
+{
+	const auto It = ReflectedObjects.find(Index);
+	const auto Fields = std::format("{} package={} package_index={} child=unknown child_index={} required_index={}",
+		Reason, PackageInfos.contains(PackageIndex) ? GetName(PackageIndex) : "unknown", PackageIndex, Index, Index);
+	if (It == ReflectedObjects.end() || It->second.PackageIndex != PackageIndex || RequiredIndices.contains(Index))
+		throw GenerationRun::Failure(Fields);
+	++GenerationRun::Skipped;
+	GenerationRun::Event("event=skip reason=" + Fields);
+}
+
+UEObject PackageManager::ResolveReflectedObject(int32 Index, int32 PackageIndex, EClassCastFlags RequiredType)
+{
+	const auto It = ReflectedObjects.find(Index);
+	auto Missing = [&]() -> UEObject
+	{
+		RecordMissing(Index, PackageIndex, "identity_changed");
+		return nullptr;
+	};
+	if (It == ReflectedObjects.end() || It->second.PackageIndex != PackageIndex)
+		return Missing();
+
+	const UEObject Object = ObjectArray::GetByIndex(Index);
+	const ReflectedObjectIdentity& Identity = It->second;
+	if (!Object || Object.GetAddress() != Identity.Address || Object.GetIndex() != Index
+		|| !Object.GetClass() || Object.GetClass().GetAddress() != Identity.Class
+		|| Object.GetOuter().GetAddress() != Identity.Outer
+		|| !Object.IsA(RequiredType))
+		return Missing();
+
+	const FName Name = Object.GetFName();
+	if (Name.GetCompIdx() != Identity.NameIndex || Name.GetNumber() != Identity.NameNumber)
+		return Missing();
+
+	return Object;
 }
 
 void PackageManager::InitNames()
 {
 	for (auto& [PackageIdx, Info] : PackageInfos)
 	{
-		const std::string PackageName = ObjectArray::GetByIndex(PackageIdx).GetValidName();
+		const UEObject Package = ObjectArray::GetByIndex(PackageIdx);
+		if (!Package || Package.GetIndex() != PackageIdx)
+			throw GenerationRun::Failure(std::format("missing_package package=unknown package_index={}", PackageIdx));
+		const std::string PackageName = Package.GetValidName();
 
 		auto [Name, bWasInserted] = UniquePackageNameTable.FindOrAdd(PackageName);
 		Info.Name = Name;
@@ -400,60 +510,58 @@ void PackageManager::InitNames()
 	}
 }
 
+namespace
+{
+	template<class Callback>
+	void VisitCycleTargets(UEStruct Struct, bool IsClass, Callback Visit)
+	{
+		PackageManagerUtils::RequireStruct(Struct);
+		StructManager::GetInfo(Struct);
+		auto Check = [&](UEStruct Target)
+		{
+			PackageManagerUtils::RequireStruct(Target);
+			StructManager::GetInfo(Target);
+			Visit(Target);
+		};
+		if (UEStruct Super = Struct.GetSuper()) Check(Super);
+		if (IsClass)
+			return;
+
+		for (UEProperty Child : Struct.GetProperties())
+		{
+			if (!Child) throw GenerationRun::Failure("missing_property");
+			if (Child.IsA(EClassCastFlags::StructProperty)) Check(PackageManagerUtils::RequirePropertyStruct(Child));
+		}
+	}
+}
+
 void PackageManager::HelperMarkStructDependenciesOfPackage(UEStruct Struct, int32 OwnPackageIdx, int32 RequiredPackageIdx, bool bIsClass)
 {
-	if (UEStruct Super = Struct.GetSuper())
+	VisitCycleTargets(Struct, bIsClass, [&](UEStruct Target)
 	{
-		if (Super.GetPackageIndex() == RequiredPackageIdx)
-			StructManager::PackageManagerSetCycleForStruct(Super.GetIndex(), OwnPackageIdx);
-	}
-
-	if (bIsClass)
-		return;
-
-	for (UEProperty Child : Struct.GetProperties())
-	{
-		if (!Child.IsA(EClassCastFlags::StructProperty))
-			continue;
-
-		const UEStruct UnderlayingStruct = Child.Cast<UEStructProperty>().GetUnderlayingStruct();
-
-		if (UnderlayingStruct.GetPackageIndex() == RequiredPackageIdx)
-			StructManager::PackageManagerSetCycleForStruct(UnderlayingStruct.GetIndex(), OwnPackageIdx);
-	}
+		if (Target.GetPackageIndex() == RequiredPackageIdx)
+			StructManager::PackageManagerSetCycleForStruct(Target, OwnPackageIdx);
+	});
 }
 
 int32 PackageManager::HelperCountStructDependenciesOfPackage(UEStruct Struct, int32 RequiredPackageIdx, bool bIsClass)
 {
-	int32 RetCount = 0x0;
-
-	if (UEStruct Super = Struct.GetSuper())
+	int32 Count = 0;
+	VisitCycleTargets(Struct, bIsClass, [&](UEStruct Target)
 	{
-		if (Super.GetPackageIndex() == RequiredPackageIdx)
-			RetCount++;
-	}
-
-	if (bIsClass)
-		return RetCount;
-
-	for (UEProperty Child : Struct.GetProperties())
-	{
-		if (!Child.IsA(EClassCastFlags::StructProperty))
-			continue;
-
-		const int32 UnderlayingStructPackageIdx = Child.Cast<UEStructProperty>().GetUnderlayingStruct().GetPackageIndex();
-
-		if (UnderlayingStructPackageIdx == RequiredPackageIdx)
-			RetCount++;
-	}
-
-	return RetCount;
+		if (Target.GetPackageIndex() == RequiredPackageIdx) ++Count;
+	});
+	return Count;
 }
 
 void PackageManager::HelperAddEnumsFromPacakageToFwdDeclarations(UEStruct Struct, std::vector<std::pair<int32, bool>>& EnumsToForwardDeclare, int32 RequiredPackageIdx, bool bMarkAsClass)
 {
+	PackageManagerUtils::RequireStruct(Struct);
 	for (UEProperty Child : Struct.GetProperties())
 	{
+		if (!Child)
+			throw GenerationRun::Failure("Missing property in package dependencies");
+
 		const bool bIsEnumPrperty = Child.IsA(EClassCastFlags::EnumProperty);
 		const bool bIsBytePrperty = Child.IsA(EClassCastFlags::ByteProperty);
 
@@ -603,6 +711,25 @@ void PackageManager::HandleCycles()
 
 	FindCycle(CleanedUpOnCycleFoundCallback);
 
+	// Validate all saved obligations before changing any package edge.
+	for (const CycleInfo& Cycle : HandledPackages)
+	{
+		const auto Package = GetInfo(Cycle.CurrentPackage);
+		const auto& Graph = Cycle.bAreStructsCyclic ? Package.GetSortedStructs() : Package.GetSortedClasses();
+		Graph.VisitAllNodesWithCallback([&](int32 Owner)
+		{
+			const auto It = CycleTargets.find(Owner);
+			if (It == CycleTargets.end()) return;
+			for (int32 Target : It->second)
+			{
+				if (ReflectedObjects.at(Target).PackageIndex == Cycle.PreviousPacakge &&
+					!StructManager::IsStructCyclicWithPackage(Target, Cycle.CurrentPackage))
+					throw GenerationRun::Failure(std::format("cycle_mark_missing package={} child_index={} required_index={} required_package={}",
+						Package.GetName(), Owner, Target, Cycle.PreviousPacakge));
+			}
+		});
+	}
+
 	/* Actually remove the cycle form our dependency-graph. Couldn't be done before as it would've invalidated the iterator */
 	for (const CycleInfo& Cycle : HandledPackages)
 	{
@@ -644,12 +771,14 @@ void PackageManager::Init()
 	if (bIsInitialized)
 		return;
 
-	bIsInitialized = true;
-
 	PackageInfos.reserve(0x800);
-
 	InitDependencies();
-	InitNames();
+	for (const auto& [Index, Info] : PackageInfos)
+	{
+		Info.StructsSorted.Validate();
+		Info.ClassesSorted.Validate();
+	}
+	bIsInitialized = true;
 }
 
 void PackageManager::PostInit()
@@ -657,11 +786,9 @@ void PackageManager::PostInit()
 	if (bIsPostInitialized)
 		return;
 
-	bIsPostInitialized = true;
-
 	StructManager::Init();
-
 	HandleCycles();
+	bIsPostInitialized = true;
 }
 
 void PackageManager::IterateSingleDependencyImplementation(SingleDependencyIterationParamsInternal& Params, bool bCheckForCycle)
@@ -716,7 +843,10 @@ void PackageManager::IterateDependenciesImplementation(const PackageManagerItera
 		.VisitedNodes = Params.VisitedNodes,
 	};
 
-	DependencyInfo& Dependencies = PackageInfos.at(Params.RequiredPackage).PackageDependencies;
+	const auto It = PackageInfos.find(Params.RequiredPackage);
+	if (It == PackageInfos.end())
+		throw GenerationRun::Failure(std::format("Missing package #{} required by #{}", Params.RequiredPackage, Params.PrevPackage));
+	DependencyInfo& Dependencies = It->second.PackageDependencies;
 
 	SingleDependencyIterationParamsInternal StructsParams{
 		.CallbackForEachPackage = CallbackForEachPackage,
