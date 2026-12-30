@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClCompile Include="AesKeys\AesKeys.cpp">
+      <Filter>AesKeys</Filter>
+    </ClCompile>
+    <ClCompile Include="AesKeys\ContainerFormat.cpp">
+      <Filter>AesKeys</Filter>
+    </ClCompile>
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="Generator\Private\Managers\CollisionManager.cpp">
       <Filter>Generator\Private\Managers</Filter>
@@ -83,6 +89,9 @@
     <ClCompile Include="Generator\Private\SharedPredefinedMembers.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <Filter Include="AesKeys">
+      <UniqueIdentifier>{9d42f8b0-42c1-4430-b811-7e554d96a601}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Engine">
       <UniqueIdentifier>{0b2e1251-929c-4f5b-bd97-9f43d1e3d1a5}</UniqueIdentifier>
     </Filter>
@@ -157,6 +166,12 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AesKeys\AesKeys.h">
+      <Filter>AesKeys</Filter>
+    </ClInclude>
+    <ClInclude Include="AesKeys\ContainerFormat.h">
+      <Filter>AesKeys</Filter>
+    </ClInclude>
     <ClInclude Include="Generator\Public\HashStringTable.h">
       <Filter>Generator\Public</Filter>
     </ClInclude>
@@ -193,7 +208,13 @@
     <ClInclude Include="Generator\Public\Generators\Generator.h">
       <Filter>Generator\Public\Generators</Filter>
     </ClInclude>
+    <ClInclude Include="GenerationRun.h">
+      <Filter>Generator</Filter>
+    </ClInclude>
     <ClInclude Include="Settings.h">
+      <Filter>Generator</Filter>
+    </ClInclude>
+    <ClInclude Include="Utf8Ini.h">
       <Filter>Generator</Filter>
     </ClInclude>
     <ClInclude Include="Generator\Public\Generators\MappingGenerator.h">

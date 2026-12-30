@@ -68,7 +68,12 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/Dumper/Utils/Dumpspace
     ${CMAKE_SOURCE_DIR}/Dumper/Utils/Encoding
     ${CMAKE_SOURCE_DIR}/Dumper/Utils/Json
+
+    # AesKeys
+    ${CMAKE_SOURCE_DIR}/Dumper/AesKeys
 )
+
+target_link_libraries(${PROJECT_NAME} PRIVATE bcrypt)
 
 # Compiler definitions
 target_compile_definitions(${PROJECT_NAME} PRIVATE

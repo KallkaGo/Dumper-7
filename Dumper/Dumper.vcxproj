@@ -301,6 +301,8 @@
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AesKeys\AesKeys.cpp" />
+    <ClCompile Include="AesKeys\ContainerFormat.cpp" />
     <ClCompile Include="Engine\Private\OffsetFinder\OffsetFinder.cpp" />
     <ClCompile Include="Generator\Private\Generators\DumpspaceGenerator.cpp" />
     <ClCompile Include="Engine\Private\Unreal\NameArray.cpp" />
@@ -333,6 +335,8 @@
     <ClCompile Include="Generator\Private\Wrappers\StructWrapper.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AesKeys\AesKeys.h" />
+    <ClInclude Include="AesKeys\ContainerFormat.h" />
     <ClInclude Include="Generator\Public\Generators\DumpspaceGenerator.h" />
     <ClInclude Include="Generator\Public\Generators\IDAMappingGenerator.h" />
     <ClInclude Include="Platform\Private\Arch_x86.h" />
@@ -359,7 +363,9 @@
     <ClInclude Include="Generator\Public\Managers\MemberManager.h" />
     <ClInclude Include="Generator\Public\Managers\PackageManager.h" />
     <ClInclude Include="Generator\Public\PredefinedMembers.h" />
+    <ClInclude Include="GenerationRun.h" />
     <ClInclude Include="Settings.h" />
+    <ClInclude Include="Utf8Ini.h" />
     <ClInclude Include="Generator\Public\Managers\StructManager.h" />
     <ClInclude Include="Engine\Public\Unreal\NameArray.h" />
     <ClInclude Include="Utils\Encoding\UnicodeNames.h" />
